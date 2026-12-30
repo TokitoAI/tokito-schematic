@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 418" width="960" height="418" role="img" aria-labelledby="chart-title chart-desc">
+  <title id="chart-title">tokito-schematic Scale Benchmark Performance</title>
+  <desc id="chart-desc">Median of 5 fresh-process runs per schematic size. 40 symbols (1 sheet): total wall 11.71 ms (layout 7.36 ms, route 2.64 ms, connectivity 1.80 ms), CPU 11.50 ms, peak RSS 5.3 MiB. 400 symbols (10 sheets): total wall 139.4 ms (layout 89.06 ms, route 28.64 ms, connectivity 20.52 ms), CPU 126.9 ms, peak RSS 15.1 MiB. 4,000 symbols (100 sheets): total wall 1655.4 ms (layout 968.0 ms, route 353.4 ms, connectivity 312.9 ms), CPU 1361.4 ms, peak RSS 110.9 MiB. </desc>
+  <style>
+    .font { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="417" rx="14" fill="#0f172a" stroke="#24344d"/>
+  <text x="28" y="36" class="font" font-size="20" font-weight="700" fill="#f8fafc">Tokito Schematic · Placement, routing and connectivity</text>
+  <text x="28" y="57" class="font" font-size="12.5" fill="#cbd5e1">Median of 5 fresh Linux processes per size · 40 symbols, 112 pins and 40 routed nets per sheet</text>
+  <rect x="24" y="74" width="576" height="278" rx="10" fill="#131f33" stroke="#24344d"/>
+  <rect x="616" y="74" width="320" height="278" rx="10" fill="#131f33" stroke="#24344d"/>
+  <text x="40" y="96" class="font" font-size="13.5" font-weight="700" fill="#f8fafc">Elapsed time by phase and total CPU time (ms)</text>
+  <text x="632" y="96" class="font" font-size="13.5" font-weight="700" fill="#f8fafc">Peak resident memory (MiB)</text>
+  <line x1="188.0" y1="106" x2="188.0" y2="338" stroke="#253449" stroke-dasharray="none"/>
+  <text x="188.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">0</text>
+  <line x1="634.0" y1="106" x2="634.0" y2="338" stroke="#253449" stroke-dasharray="none"/>
+  <text x="634.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">0</text>
+  <line x1="260.0" y1="106" x2="260.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="260.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">500.0</text>
+  <line x1="683.5" y1="106" x2="683.5" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="683.5" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">30</text>
+  <line x1="332.0" y1="106" x2="332.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="332.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">1000.0</text>
+  <line x1="733.0" y1="106" x2="733.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="733.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">60</text>
+  <line x1="404.0" y1="106" x2="404.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="404.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">1500.0</text>
+  <line x1="782.5" y1="106" x2="782.5" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="782.5" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">90</text>
+  <line x1="476.0" y1="106" x2="476.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="476.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">2000.0</text>
+  <line x1="832.0" y1="106" x2="832.0" y2="338" stroke="#253449" stroke-dasharray="2,3"/>
+  <text x="832.0" y="349" text-anchor="middle" class="mono" font-size="10" fill="#94a3b8">120</text>
+  <text x="40" y="124" class="font" font-size="14" font-weight="700" fill="#f8fafc">40 symbols</text>
+  <text x="40" y="141" class="font" font-size="11.5" fill="#94a3b8">1 sheet · 40 routes</text>
+  <rect x="188" y="112" width="288" height="16" rx="3" fill="#1e293b"/>
+  <rect x="188.00" y="112" width="1.20" height="16" rx="2" fill="#56b4e9"/>
+  <rect x="189.06" y="112" width="1.20" height="16" fill="#2dd4bf"/>
+  <rect x="189.44" y="112" width="1.20" height="16" rx="2" fill="#fbbf24"/>
+  <line x1="189.62" y1="120.0" x2="191.18" y2="120.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="189.62" y1="115.0" x2="189.62" y2="125.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="191.18" y1="115.0" x2="191.18" y2="125.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <rect x="188" y="134" width="288" height="9" rx="2" fill="#1e293b"/>
+  <rect x="188" y="134" width="1.66" height="9" rx="2" fill="#f472b6"/>
+  <text x="582" y="125" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">11.71 ms</text>
+  <text x="582" y="143" text-anchor="end" class="mono" font-size="11" fill="#f472b6">CPU 11.50 ms</text>
+  <text x="188" y="158" class="mono" font-size="10.5" fill="#94a3b8">L 7.36 · R 2.64 · C 1.80 ms</text>
+  <rect x="634" y="115" width="198" height="16" rx="3" fill="#1e293b"/>
+  <rect x="634" y="115" width="8.69" height="16" rx="3" fill="#a78bfa"/>
+  <text x="918" y="128" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">5.3 MiB</text>
+  <text x="634" y="147" class="mono" font-size="10.5" fill="#94a3b8">82 wire edges verified</text>
+  <text x="40" y="208" class="font" font-size="14" font-weight="700" fill="#f8fafc">400 symbols</text>
+  <text x="40" y="225" class="font" font-size="11.5" fill="#94a3b8">10 sheets · 400 routes</text>
+  <rect x="188" y="196" width="288" height="16" rx="3" fill="#1e293b"/>
+  <rect x="188.00" y="196" width="12.83" height="16" rx="2" fill="#56b4e9"/>
+  <rect x="200.83" y="196" width="4.12" height="16" fill="#2dd4bf"/>
+  <rect x="204.95" y="196" width="2.95" height="16" rx="2" fill="#fbbf24"/>
+  <line x1="205.82" y1="204.0" x2="216.33" y2="204.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="205.82" y1="199.0" x2="205.82" y2="209.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="216.33" y1="199.0" x2="216.33" y2="209.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <rect x="188" y="218" width="288" height="9" rx="2" fill="#1e293b"/>
+  <rect x="188" y="218" width="18.28" height="9" rx="2" fill="#f472b6"/>
+  <text x="582" y="209" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">139.4 ms</text>
+  <text x="582" y="227" text-anchor="end" class="mono" font-size="11" fill="#f472b6">CPU 126.9 ms</text>
+  <text x="188" y="242" class="mono" font-size="10.5" fill="#94a3b8">L 89.06 · R 28.64 · C 20.52 ms</text>
+  <rect x="634" y="199" width="198" height="16" rx="3" fill="#1e293b"/>
+  <rect x="634" y="199" width="24.83" height="16" rx="3" fill="#a78bfa"/>
+  <text x="918" y="212" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">15.1 MiB</text>
+  <text x="634" y="231" class="mono" font-size="10.5" fill="#94a3b8">830 wire edges verified</text>
+  <text x="40" y="292" class="font" font-size="14" font-weight="700" fill="#f8fafc">4,000 symbols</text>
+  <text x="40" y="309" class="font" font-size="11.5" fill="#94a3b8">100 sheets · 4,000 routes</text>
+  <rect x="188" y="280" width="288" height="16" rx="3" fill="#1e293b"/>
+  <rect x="188.00" y="280" width="139.39" height="16" rx="2" fill="#56b4e9"/>
+  <rect x="327.39" y="280" width="50.89" height="16" fill="#2dd4bf"/>
+  <rect x="378.28" y="280" width="45.06" height="16" rx="2" fill="#fbbf24"/>
+  <line x1="408.95" y1="288.0" x2="447.11" y2="288.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="408.95" y1="283.0" x2="408.95" y2="293.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <line x1="447.11" y1="283.0" x2="447.11" y2="293.0" stroke="#e2e8f0" stroke-width="1.4"/>
+  <rect x="188" y="302" width="288" height="9" rx="2" fill="#1e293b"/>
+  <rect x="188" y="302" width="196.04" height="9" rx="2" fill="#f472b6"/>
+  <text x="582" y="293" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">1655.4 ms</text>
+  <text x="582" y="311" text-anchor="end" class="mono" font-size="11" fill="#f472b6">CPU 1361.4 ms</text>
+  <text x="188" y="326" class="mono" font-size="10.5" fill="#94a3b8">L 968.0 · R 353.4 · C 312.9 ms</text>
+  <rect x="634" y="283" width="198" height="16" rx="3" fill="#1e293b"/>
+  <rect x="634" y="283" width="182.96" height="16" rx="3" fill="#a78bfa"/>
+  <text x="918" y="296" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#f8fafc">110.9 MiB</text>
+  <text x="634" y="315" class="mono" font-size="10.5" fill="#94a3b8">8,228 wire edges verified</text>
+  <rect x="28" y="367" width="11" height="11" rx="2" fill="#56b4e9"/>
+  <text x="44" y="376" class="font" font-size="11.5" fill="#cbd5e1">Placement (L)</text>
+  <rect x="148" y="367" width="11" height="11" rx="2" fill="#2dd4bf"/>
+  <text x="164" y="376" class="font" font-size="11.5" fill="#cbd5e1">Routing (R)</text>
+  <rect x="292" y="367" width="11" height="11" rx="2" fill="#fbbf24"/>
+  <text x="308" y="376" class="font" font-size="11.5" fill="#cbd5e1">Nets &amp; export (C)</text>
+  <rect x="456" y="367" width="11" height="11" rx="2" fill="#f472b6"/>
+  <text x="472" y="376" class="font" font-size="11.5" fill="#cbd5e1">Total CPU</text>
+  <line x1="554" y1="372" x2="570" y2="372" stroke="#e2e8f0" stroke-width="1.6"/>
+  <line x1="554" y1="368" x2="554" y2="376" stroke="#e2e8f0" stroke-width="1.6"/>
+  <line x1="570" y1="368" x2="570" y2="376" stroke="#e2e8f0" stroke-width="1.6"/>
+  <text x="576" y="376" class="font" font-size="11.5" fill="#cbd5e1">Wall min–max</text>
+  <rect x="682" y="367" width="11" height="11" rx="2" fill="#a78bfa"/>
+  <text x="698" y="376" class="font" font-size="11.5" fill="#cbd5e1">Peak RSS (VmHWM)</text>
+  <text x="28" y="402" class="font" font-size="10.5" fill="#94a3b8">Wall: std::time::Instant · CPU: Linux proc_schedstat · Peak RSS: /proc/self/status VmHWM · Linear 0-based axes</text>
+</svg>

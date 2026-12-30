@@ -7,7 +7,7 @@ multi-sheet hierarchical connectivity (`tokito_schematic::core`).
 
 ## Running the benchmark
 
-Run from the `tokito-schematic` repository root on Linux with the Rust 1.96.0
+Run from the repository root on Linux. To reproduce these results, select the Rust 1.96.0
 toolchain:
 
 ```sh
@@ -119,12 +119,21 @@ A JSONL sample is emitted only after all post-conditions pass:
 
 ## Recorded results
 
-No benchmark numbers are pre-populated or estimated in this document. Run
-`scripts/benchmark.sh 5 > docs/scale-samples.jsonl` and
-`scripts/benchmark-chart.sh docs/scale-samples.jsonl > docs/images/benchmarks.svg`
-on the target host, then record host details (CPU model, kernel, Rust toolchain,
-pinning, date) and the measured medians below:
+On 2026-12-30 we measured [revision 03e0bafa](https://github.com/TokitoAI/tokito-schematic/commit/03e0bafa967cfa43fdd86da0bd87d9e49719939e)
+with Rust 1.96.0 on Linux 7.0.0-1021-gcp (four Intel Xeon 2.20 GHz vCPUs,
+16 GiB RAM). The host was shared with other builds. Runs had no CPU affinity.
+Each row shows the median of five [fresh processes](scale-samples.jsonl).
+Phase medians can sum to a different value than the median total. Total time
+excludes fixture construction, initial document import and final assertions.
 
 | Sheets | Symbols | Routed nets | Placement (ms) | Route (ms) | Connectivity (ms) | Total wall (ms) | Total CPU (ms) | Peak RSS (MiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| _Run `scripts/benchmark.sh` to populate_ | — | — | — | — | — | — | — | — |
+| 1 | 40 | 40 | 7.36 | 2.64 | 1.8 | 11.71 | 11.5 | 5.3 |
+| 10 | 400 | 400 | 89.06 | 28.64 | 20.52 | 139.36 | 126.93 | 15.1 |
+| 100 | 4000 | 4000 | 967.97 | 353.4 | 312.93 | 1655.4 | 1361.38 | 110.9 |
+
+![Elapsed time, CPU time and peak resident memory at three sheet counts](images/benchmarks.svg)
+
+The largest case placed 4,000 symbols across 100 sheets and validated 99
+hierarchical bindings. Because the number of symbols per sheet stays fixed,
+these results do not predict the cost of placing 4,000 symbols on one sheet.

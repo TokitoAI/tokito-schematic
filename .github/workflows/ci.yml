@@ -39,5 +39,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo +1.96.0 package --locked
+      - run: cargo +1.96.0 run --locked --example inspect -- tests/fixtures/qa-analog-cloud-v5.json | grep -Fx "Sheets 1 · Nets 5 · Mapped pins 17"
       - run: cargo +1.96.0 run --locked --example divider | diff - docs/images/divider.svg
       - run: cargo +1.96.0 run --locked --example scale -- 1 1

@@ -4,16 +4,19 @@ Build a schematic editor, run electrical checks in a batch job, or place symbols
 
 ![A two-resistor voltage divider generated from the example’s snapped coordinates and transformed pin positions](docs/images/divider.svg)
 
-[Integration guide](docs/integration.md) · [Runnable example](examples/divider.rs) · [Contributing](CONTRIBUTING.md)
+[Integration guide](docs/integration.md) · [Examples](examples) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md)
 
 ## Start with a circuit
 
-The [divider example](examples/divider.rs) places two resistors, transforms their local pin offsets into sheet coordinates and connects the midpoint to VOUT. Its SVG is the illustration above. Run it from a checkout with Rust 1.95 or newer.
+From a checkout with Rust 1.95 or newer, inspect a saved schematic, generate a drawing and open the API documentation.
 
 ```sh
+cargo run --locked --example inspect -- tests/fixtures/qa-analog-cloud-v5.json
 cargo run --locked --example divider > divider.svg
 cargo doc --locked --no-deps --open
 ```
+
+The [inspection example](examples/inspect.rs) loads the included analog fixture and resolves five nets across 17 mapped pins on one sheet. The [divider example](examples/divider.rs) uses grid snapping and pin transforms to draw the circuit above.
 
 **Private preview.** The package is unpublished. With repository access, add a checkout to a neighboring Rust project using `cargo add --path ../tokito-schematic`. For a shared build, pin the reviewed Git commit in your manifest and commit the lockfile.
 
@@ -47,6 +50,10 @@ Your application owns the event loop, rendering, catalog access and persistence.
 ## Performance
 
 The [scale benchmark](docs/benchmarks.md) places symbols, routes point-to-point nets and rebuilds connectivity on 1, 10 and 100 sheets. Each sheet has 40 symbols and 112 pins. The harness checks the routed endpoints, layout clearance and cross-sheet connections before recording a sample.
+
+![Median elapsed time, CPU time and peak memory for 40, 400 and 4,000 symbols](docs/images/benchmarks.svg)
+
+On a shared Linux host, the 100-sheet case took a median of **1.66 seconds** across the three measured phases and peaked at a median **110.9 MiB** of resident memory. These are synthetic multi-sheet circuits. See the [15 raw samples](docs/scale-samples.jsonl) for individual runs.
 
 ## License
 

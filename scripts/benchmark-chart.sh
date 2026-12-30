@@ -171,8 +171,8 @@ END {
     # Left panel: Wall & CPU time (ms)
     lp_x = 24
     lp_w = 576
-    lp_bar_x = 168
-    lp_bar_w = 308
+    lp_bar_x = 188
+    lp_bar_w = 288
     lp_val_x = lp_x + lp_w - 18
 
     # Right panel: Peak RSS (MiB)
@@ -220,8 +220,8 @@ END {
     printf "  <rect x=\"0.5\" y=\"0.5\" width=\"%d\" height=\"%d\" rx=\"14\" fill=\"%s\" stroke=\"%s\"/>\n", width - 1, height - 1, bg_page, stroke_box
 
     # Header
-    printf "  <text x=\"28\" y=\"36\" class=\"font\" font-size=\"20\" font-weight=\"700\" fill=\"%s\">tokito-schematic — Reproducible Scale Benchmark</text>\n", fg_primary
-    printf "  <text x=\"28\" y=\"57\" class=\"font\" font-size=\"12.5\" fill=\"%s\">Median of %d fresh Linux processes per size · Placement (Sugiyama) + Core A* Routing + Connectivity &amp; V2 Export</text>\n", fg_muted, reps
+    printf "  <text x=\"28\" y=\"36\" class=\"font\" font-size=\"20\" font-weight=\"700\" fill=\"%s\">Tokito Schematic · Placement, routing and connectivity</text>\n", fg_primary
+    printf "  <text x=\"28\" y=\"57\" class=\"font\" font-size=\"12.5\" fill=\"%s\">Median of %d fresh Linux processes per size · 40 symbols, 112 pins and 40 routed nets per sheet</text>\n", fg_muted, reps
 
     # Panel frames
     panel_y = 74
@@ -230,8 +230,8 @@ END {
     printf "  <rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" rx=\"10\" fill=\"%s\" stroke=\"%s\"/>\n", rp_x, panel_y, rp_w, panel_h, bg_panel, stroke_box
 
     # Panel titles
-    printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"13.5\" font-weight=\"700\" fill=\"%s\">Wall Time by Phase vs. CPU Time (ms)</text>\n", lp_x + 16, panel_y + 22, fg_primary
-    printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"13.5\" font-weight=\"700\" fill=\"%s\">Peak RSS Memory (MiB)</text>\n", rp_x + 16, panel_y + 22, fg_primary
+    printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"13.5\" font-weight=\"700\" fill=\"%s\">Elapsed time by phase and total CPU time (ms)</text>\n", lp_x + 16, panel_y + 22, fg_primary
+    printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"13.5\" font-weight=\"700\" fill=\"%s\">Peak resident memory (MiB)</text>\n", rp_x + 16, panel_y + 22, fg_primary
 
     # Vertical 0-based linear reference gridlines (0%, 25%, 50%, 75%, 100%)
     grid_top = panel_y + 32
@@ -255,7 +255,7 @@ END {
 
         # Left label: symbol count + sheet count
         printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"14\" font-weight=\"700\" fill=\"%s\">%s symbols</text>\n", lp_x + 16, ry + 18, fg_primary, comma_int(symbols[i])
-        printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">%d %s · %s nets</text>\n", lp_x + 16, ry + 35, fg_subtle, sheets[i], sh_unit, comma_int(routed[i])
+        printf "  <text x=\"%d\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">%d %s · %s routes</text>\n", lp_x + 16, ry + 35, fg_subtle, sheets[i], sh_unit, comma_int(routed[i])
 
         # Stacked wall-time track & segments
         wall_y = ry + 6
@@ -325,10 +325,10 @@ END {
     printf "  <text x=\"44\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Placement (L)</text>\n", leg_y, fg_muted
 
     printf "  <rect x=\"148\" y=\"%d\" width=\"11\" height=\"11\" rx=\"2\" fill=\"%s\"/>\n", leg_y - 9, c_route
-    printf "  <text x=\"164\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Core A* Route (R)</text>\n", leg_y, fg_muted
+    printf "  <text x=\"164\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Routing (R)</text>\n", leg_y, fg_muted
 
     printf "  <rect x=\"292\" y=\"%d\" width=\"11\" height=\"11\" rx=\"2\" fill=\"%s\"/>\n", leg_y - 9, c_conn
-    printf "  <text x=\"308\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Connectivity &amp; V2 (C)</text>\n", leg_y, fg_muted
+    printf "  <text x=\"308\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Nets &amp; export (C)</text>\n", leg_y, fg_muted
 
     printf "  <rect x=\"456\" y=\"%d\" width=\"11\" height=\"11\" rx=\"2\" fill=\"%s\"/>\n", leg_y - 9, c_cpu
     printf "  <text x=\"472\" y=\"%d\" class=\"font\" font-size=\"11.5\" fill=\"%s\">Total CPU</text>\n", leg_y, fg_muted
