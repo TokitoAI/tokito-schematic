@@ -1,0 +1,36 @@
+[package]
+name = "tokito-schematic"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Schematic editing, placement, routing, connectivity and electrical checks in Rust"
+license = "MIT"
+repository = "https://github.com/TokitoAI/tokito-schematic"
+readme = "README.md"
+keywords = ["eda", "schematic", "electronics", "routing", "placement"]
+categories = ["science", "algorithms"]
+publish = false
+
+[features]
+test-support = []
+
+[dependencies]
+hex = "0.4"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+egui = { version = "0.38", default-features = false }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+
+[dev-dependencies]
+proptest = "1"
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+collapsible_if = "allow"
+needless_borrow = "allow"
+needless_borrows_for_generic_args = "allow"
