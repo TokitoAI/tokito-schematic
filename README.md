@@ -6,9 +6,19 @@ Build a schematic editor, run electrical checks in a batch job, or place symbols
 
 [Integration guide](docs/integration.md) · [Examples](examples) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md)
 
+## Install
+
+Use Rust 1.95 or newer. Add the library to your project with Cargo.
+
+```sh
+cargo add tokito-schematic@0.1.0
+```
+
+[API reference](https://docs.rs/tokito-schematic/0.1.0/tokito_schematic/) · [Crate](https://crates.io/crates/tokito-schematic) · [Release notes](CHANGELOG.md)
+
 ## Start with a circuit
 
-From a checkout with Rust 1.95 or newer, inspect a saved schematic, generate a drawing and open the API documentation.
+From the repository root, inspect a saved schematic, generate a drawing and open the API documentation.
 
 ```sh
 cargo run --locked --example inspect -- tests/fixtures/qa-analog-cloud-v5.json
@@ -17,8 +27,6 @@ cargo doc --locked --no-deps --open
 ```
 
 The [inspection example](examples/inspect.rs) loads the included analog fixture and resolves five nets across 17 mapped pins on one sheet. The [divider example](examples/divider.rs) uses grid snapping and pin transforms to draw the circuit above.
-
-**Private preview.** The package is unpublished. With repository access, add a checkout to a neighboring Rust project using `cargo add --path ../tokito-schematic`. For a shared build, pin the reviewed Git commit in your manifest and commit the lockfile.
 
 ## Where to start in the API
 
@@ -57,4 +65,4 @@ On a shared Linux host, the 100-sheet case took a median of **1.66 seconds** acr
 
 ## License
 
-MIT. See [LICENSE](LICENSE) and [LICENSE-DESKTOP](LICENSE-DESKTOP) for the original notices.
+MIT. See [LICENSE](LICENSE) and [LICENSE-DESKTOP](LICENSE-DESKTOP) for the original notices. The [example circuit notes](tests/fixtures/README.md) describe the embedded symbols.

@@ -9,7 +9,7 @@ repository = "https://github.com/TokitoAI/tokito-schematic"
 readme = "README.md"
 keywords = ["eda", "schematic", "electronics", "routing", "placement"]
 categories = ["science", "algorithms"]
-publish = false
+publish = ["crates-io"]
 
 [features]
 test-support = []
