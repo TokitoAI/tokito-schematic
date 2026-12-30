@@ -1,0 +1,53 @@
+{
+  "active_sheet": "root",
+  "can_undo": false,
+  "pan": [
+    10.0,
+    20.0
+  ],
+  "primary": null,
+  "selected": [
+    "7d9b4ebb-eb17-5234-8cf8-3da585c8c3a9"
+  ],
+  "symbols": [
+    {
+      "ref": "C1",
+      "value": "100n",
+      "x": -240.0,
+      "y": -640.0
+    },
+    {
+      "ref": "J1",
+      "value": "Conn_01x02_Pin",
+      "x": 840.0,
+      "y": 40.0
+    },
+    {
+      "ref": "J2",
+      "value": "4k7",
+      "x": 840.0,
+      "y": 560.0
+    },
+    {
+      "ref": "J3",
+      "value": "Conn_01x02_Pin",
+      "x": -120.0,
+      "y": 720.0
+    },
+    {
+      "ref": "R1",
+      "value": "10k",
+      "x": -960.0,
+      "y": -680.0
+    },
+    {
+      "ref": "R2",
+      "value": "10k",
+      "x": 120.0,
+      "y": -680.0
+    }
+  ],
+  "tool": "Select",
+  "wire_segments": 23,
+  "zoom": 1.0
+}
