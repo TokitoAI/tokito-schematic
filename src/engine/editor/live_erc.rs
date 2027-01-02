@@ -47,7 +47,33 @@ fn sheet_erc(
     let mut candidates = SchematicDocument::empty();
     let cache = HashMap::new();
     for symbol in &editor.symbols {
-        let symbol = super::sheets::symbol_to_document(symbol, &editor.active_sheet_id, &cache);
+        let mut projected =
+            super::sheets::symbol_to_document(symbol, &editor.active_sheet_id, &cache);
+        // On load the canvas spreads coincident blank-name pins because their
+        // names alone cannot establish a stack. ERC also has the explicit marker
+        // and raw connectivity, so recover those pins' committed offsets.
+        if symbol.pin_layout.is_empty() && !editor.no_connects.is_empty() {
+            if let Some(committed) = editor
+                .core
+                .document()
+                .symbol(crate::core::SymbolId::new(symbol.uid))
+            {
+                for pin in &mut projected.pins {
+                    if pin.name.trim().is_empty() {
+                        if let Some(raw) = committed
+                            .pins
+                            .get(&crate::core::PinKey::new(pin.identity_key()))
+                        {
+                            pin.offset = crate::models::DocumentPoint {
+                                x: raw.offset.x as f64,
+                                y: raw.offset.y as f64,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let symbol = projected;
         let mut sites = HashSet::new();
         if symbol
             .pins
