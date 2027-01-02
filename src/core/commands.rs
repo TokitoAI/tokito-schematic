@@ -300,6 +300,7 @@ fn prepare_transaction(
             let mut staged = before.clone();
             let mut ctx = ApplyContext::default();
             apply_unvalidated(&mut staged, &command, &mut ctx)?;
+            crate::core::retain_imported_label_scope(&before, &mut staged);
             staged
         }
     };

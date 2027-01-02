@@ -221,15 +221,18 @@ impl<'a> Builder<'a> {
     }
 
     fn build(mut self) -> ConnectivitySnapshot {
-        self.collect_physical_components();
+        self.collect_physical_components(None);
         self.attach_names();
         self.bind_hierarchy();
         self.attach_bus_members();
         self.resolve_named_components()
     }
 
-    fn collect_physical_components(&mut self) {
+    fn collect_physical_components(&mut self, only_sheet: Option<&SheetId>) {
         for (sheet_id, sheet) in &self.document.sheets {
+            if only_sheet.is_some_and(|id| id != sheet_id) {
+                continue;
+            }
             let mut adjacency = BTreeMap::<ConnectionPoint, BTreeSet<ConnectionPoint>>::new();
             let mut point_positions = BTreeMap::<ConnectionPoint, Point>::new();
 
@@ -360,6 +363,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn attached_bus_names<'s>(&self, sheet: &'s crate::core::Sheet) -> BTreeSet<&'s str> {
+        sheet
+            .bus_entries
+            .values()
+            .filter(|entry| self.bus_entry_components.contains_key(&entry.id))
+            .map(|entry| entry.member.as_str())
+            .collect()
+    }
+
     fn attach_names(&mut self) {
         for (sheet_id, sheet) in &self.document.sheets {
             let attached_labels: Vec<_> = sheet
@@ -370,13 +382,17 @@ impl<'a> Builder<'a> {
                         .map(|component| (label, component))
                 })
                 .collect();
+            let bus_names = self.attached_bus_names(sheet);
             let global_names: BTreeSet<_> = attached_labels
                 .iter()
                 .filter(|(label, _)| label.kind == NetLabelKind::Global)
                 .map(|(label, _)| label.name.as_str())
                 .collect();
             for (label, component) in attached_labels {
-                let kind = label.electrical_kind(global_names.contains(label.name.as_str()));
+                let kind = label.electrical_kind(
+                    global_names.contains(label.name.as_str())
+                        && !bus_names.contains(label.name.as_str()),
+                );
                 let (priority, source, scope) = match kind {
                     NetLabelKind::Local => (
                         1,
@@ -781,6 +797,111 @@ impl<'a> Builder<'a> {
             snapshot.nets.insert(id, net);
         }
         snapshot
+    }
+}
+
+#[derive(Default)]
+struct ImportedLabelAttachments<'a> {
+    locals: BTreeSet<LabelId>,
+    globals: BTreeMap<&'a str, BTreeSet<LabelId>>,
+    bus_names: BTreeSet<&'a str>,
+}
+
+fn imported_label_attachments<'a>(
+    document: &'a CoreDocument,
+    sheet_id: &SheetId,
+) -> ImportedLabelAttachments<'a> {
+    let mut attachments = ImportedLabelAttachments::default();
+    let Some(sheet) = document.sheets.get(sheet_id) else {
+        return attachments;
+    };
+    if !sheet.labels.values().any(|label| label.kicad_global_scope) {
+        return attachments;
+    }
+    let mut builder = Builder::new(document);
+    builder.collect_physical_components(Some(sheet_id));
+    for label in sheet.labels.values() {
+        let local = label.kind == NetLabelKind::Local && label.kicad_global_scope;
+        let global = label.kind == NetLabelKind::Global;
+        if !(local || global)
+            || builder
+                .single_component_at(sheet_id, label.position, None, None)
+                .is_none()
+        {
+            continue;
+        }
+        if local {
+            attachments.locals.insert(label.id);
+        } else {
+            attachments
+                .globals
+                .entry(label.name.as_str())
+                .or_default()
+                .insert(label.id);
+        }
+    }
+    attachments.bus_names = builder.attached_bus_names(sheet);
+    attachments
+}
+
+pub(crate) fn promoted_imported_labels(
+    document: &CoreDocument,
+    sheet_id: &SheetId,
+) -> BTreeSet<LabelId> {
+    let attachments = imported_label_attachments(document, sheet_id);
+    attachments
+        .locals
+        .into_iter()
+        .filter(|id| {
+            let name = document.sheets[sheet_id].labels[id].name.as_str();
+            attachments.globals.contains_key(name) && !attachments.bus_names.contains(name)
+        })
+        .collect()
+}
+
+pub(crate) fn retain_imported_label_scope(before: &CoreDocument, after: &mut CoreDocument) {
+    let changed: Vec<_> = after
+        .sheets
+        .iter()
+        .filter(|(id, sheet)| {
+            before.sheets.get(*id) != Some(*sheet)
+                && sheet.labels.values().any(|label| label.kicad_global_scope)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in changed {
+        let original = imported_label_attachments(before, &id);
+        let current = imported_label_attachments(after, &id);
+        let invalid: Vec<_> = after.sheets[&id]
+            .labels
+            .values()
+            .filter(|label| label.kicad_global_scope)
+            .filter(|label| {
+                let unchanged_name = before
+                    .sheets
+                    .get(&id)
+                    .and_then(|sheet| sheet.labels.get(&label.id))
+                    .is_some_and(|old| old.name == label.name);
+                let name = label.name.as_str();
+                !(unchanged_name
+                    && original.locals.contains(&label.id)
+                    && current.locals.contains(&label.id)
+                    && original
+                        .globals
+                        .get(name)
+                        .zip(current.globals.get(name))
+                        .is_some_and(|(old, new)| old.is_subset(new)))
+            })
+            .map(|label| label.id)
+            .collect();
+        let sheet = after.sheets.get_mut(&id).expect("changed sheet exists");
+        for label in invalid {
+            sheet
+                .labels
+                .get_mut(&label)
+                .expect("invalid label exists")
+                .kicad_global_scope = false;
+        }
     }
 }
 

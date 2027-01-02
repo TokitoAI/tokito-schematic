@@ -459,6 +459,47 @@ fn only_imported_local_label_joins_same_sheet_global_label() {
         .unwrap();
     foreign_global.kind = NetLabelKind::Global;
     let global_label = LabelId::new(uuid(1_101));
+    let source = tokito_schematic::models::v2_from_core(&document)
+        .unwrap()
+        .document;
+    for edit in ["rename", "detach", "remove"] {
+        let mut editor =
+            tokito_schematic::engine::editor::core_runtime::EditorCore::from_v2(&source).unwrap();
+        let mut staged = editor.export_v2().unwrap();
+        let index = staged
+            .net_labels
+            .iter()
+            .position(|label| label.id == global_label.into_uuid())
+            .unwrap();
+        let mut replacement = staged.net_labels[index].clone();
+        match edit {
+            "rename" => staged.net_labels[index].name = "RENAMED".into(),
+            "detach" => {
+                staged.net_labels[index].position =
+                    tokito_schematic::models::DocumentPoint { x: 500.0, y: 500.0 };
+            }
+            "remove" => {
+                staged.net_labels.remove(index);
+            }
+            _ => unreachable!(),
+        }
+        editor.commit_v2(&staged).unwrap();
+        assert!(
+            !editor.document().sheets[&root_id].labels[&local_label].kicad_global_scope,
+            "{edit}"
+        );
+
+        replacement.id = uuid(1_104);
+        let mut staged = editor.export_v2().unwrap();
+        staged.net_labels.push(replacement);
+        editor.commit_v2(&staged).unwrap();
+        assert_ne!(
+            pin_net(editor.connectivity(), 1_000),
+            pin_net(editor.connectivity(), 1_001),
+            "{edit}"
+        );
+    }
+
     for edit in ["rename", "detach", "remove", "paste"] {
         let mut edited = document.clone();
         let root = edited.sheets.get_mut(&root_id).unwrap();

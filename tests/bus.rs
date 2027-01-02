@@ -341,10 +341,31 @@ fn global_label_does_not_join_native_local_label_or_bus_member() {
     let global = snapshot.pin_nets[&global_pin];
     let local = snapshot.pin_nets[&PinIdentity {
         symbol: local_symbol,
-        key: local_key,
+        key: local_key.clone(),
     }];
     assert_eq!(local, snapshot.bus_entry_nets[&entry]);
     assert_ne!(local, global);
+
+    document
+        .sheets
+        .get_mut(&sheet)
+        .unwrap()
+        .labels
+        .get_mut(&LabelId::new(uuid(905)))
+        .unwrap()
+        .kicad_global_scope = true;
+    let snapshot = ConnectivitySnapshot::build(&document);
+    assert_eq!(
+        snapshot.pin_nets[&PinIdentity {
+            symbol: local_symbol,
+            key: local_key,
+        }],
+        snapshot.bus_entry_nets[&entry]
+    );
+    assert_ne!(
+        snapshot.bus_entry_nets[&entry],
+        snapshot.pin_nets[&global_pin]
+    );
 
     document
         .sheets

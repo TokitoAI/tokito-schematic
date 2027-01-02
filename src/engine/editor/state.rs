@@ -2171,6 +2171,7 @@ impl SchematicEditor {
         for label in &cb.net_labels {
             let mut label = label.clone();
             label.id = Uuid::new_v4();
+            label.kicad_global_scope = false;
             label.pos = snap_world_pos(label.pos + nudge);
             self.selected_net_labels.insert(label.id);
             self.selected_net_label = Some(label.id);
@@ -3901,12 +3902,26 @@ impl SchematicEditor {
     /// from every power/label on every single refresh, not just after a
     /// specific user gesture.
     fn sync_naming_acts(&mut self) {
+        let promoted = if self.net_labels.iter().any(|label| label.kicad_global_scope) {
+            self.trial_core_after_projection_wire_ids()
+                .map(|trial| {
+                    crate::core::promoted_imported_labels(
+                        &trial,
+                        &crate::core::SheetId::new(self.active_sheet_id.clone()),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let mut acts: Vec<(Pos2, String, local_join_guard::NamingSources)> = Vec::new();
         for l in &self.net_labels {
             let name = l.name.trim();
             if !name.is_empty() && name != DEFAULT_NET_NAME {
                 let mut sources = local_join_guard::NamingSources::default();
-                sources.add_label(l.electrical_kind());
+                sources.add_label(
+                    l.electrical_kind(promoted.contains(&crate::core::LabelId::new(l.id))),
+                );
                 acts.push((l.pos, name.to_string(), sources));
             }
         }
@@ -8356,7 +8371,7 @@ mod tests {
 
         editor.clear_selection();
         editor.net_labels.push(NetLabel {
-            kicad_global_scope: false,
+            kicad_global_scope: true,
             text_height_nm: None,
             shape: None,
             id: Uuid::new_v4(),
@@ -8372,6 +8387,8 @@ mod tests {
         assert!(editor.copy_selection());
         assert_eq!(editor.paste_clipboard(), 1);
         assert_eq!(editor.selected_net_label, Some(editor.net_labels[1].id));
+        assert!(editor.net_labels[0].kicad_global_scope);
+        assert!(!editor.net_labels[1].kicad_global_scope);
     }
 
     #[test]

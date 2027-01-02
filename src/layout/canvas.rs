@@ -958,8 +958,12 @@ pub struct NetLabel {
 }
 
 impl NetLabel {
-    pub(crate) fn electrical_kind(&self) -> crate::models::NetLabelKind {
-        self.kind
+    pub(crate) fn electrical_kind(&self, promoted: bool) -> crate::models::NetLabelKind {
+        if promoted {
+            crate::models::NetLabelKind::Global
+        } else {
+            self.kind
+        }
     }
 }
 
