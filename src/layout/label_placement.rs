@@ -662,11 +662,24 @@ pub fn place_labels(
         })
         .collect();
 
+    // Global flag width grows with its character count. When terminals
+    // have equally few clear seats, place the longer caption first so a
+    // shorter flag cannot occupy the space the longer one needs.
+    let caption_lengths: Vec<_> = requests
+        .iter()
+        .map(|request| request.name.chars().count())
+        .collect();
+
     while !remaining.is_empty() {
         // Most-constrained-first: fewest conflict-free candidates wins.
         let next = remaining
             .iter()
-            .min_by(|(key_a, a), (key_b, b)| free[*a].cmp(&free[*b]).then_with(|| key_a.cmp(key_b)))
+            .min_by(|(key_a, a), (key_b, b)| {
+                free[*a]
+                    .cmp(&free[*b])
+                    .then_with(|| caption_lengths[*b].cmp(&caption_lengths[*a]))
+                    .then_with(|| key_a.cmp(key_b))
+            })
             .cloned();
         let Some((key, idx)) = next else { break };
         remaining.remove(&(key, idx));
@@ -684,10 +697,10 @@ pub fn place_labels(
             separation,
         );
         // Search farther when the preferred ladder cannot seat the flag
-        // cleanly. Keep an electrically legal near seat if the far ladder
-        // cannot eliminate the visual conflicts.
+        // cleanly. Keep the near seat when the far ladder cannot improve its
+        // visual score.
         let chosen = match preferred {
-            Some((_, _, false)) => preferred,
+            Some((_, _, (0, 0))) => preferred,
             _ => best_separated_candidate(
                 request,
                 &rect_of,
@@ -698,10 +711,10 @@ pub fn place_labels(
                 idx,
                 separation,
             )
-            .filter(|&(_, _, forced)| !forced || preferred.is_none())
+            .filter(|&(_, _, score)| preferred.is_none_or(|(_, _, near)| score < near))
             .or(preferred),
         };
-        let Some((anchor, rotation_deg, forced)) = chosen else {
+        let Some((anchor, rotation_deg, score)) = chosen else {
             // Every candidate — near ladder and far — was refused by
             // `separated`. There is no honest anchor here, and seating the
             // label anyway would draw its lead line onto another net's copper
@@ -734,7 +747,7 @@ pub fn place_labels(
         placed[idx] = Some(LabelPlacement {
             anchor,
             rotation_deg,
-            forced,
+            forced: score != (0, 0),
         });
 
         // What just changed: the rects this label now occupies, plus the exit
@@ -766,8 +779,8 @@ pub fn place_labels(
 /// The earliest-ranked [`TerminalSeparation`]-legal candidate with the fewest
 /// visual conflicts, or `None` when the veto refused every one of them.
 ///
-/// Returns `(anchor, rotation, forced)`; `forced` is true when nothing was
-/// conflict-free and the least-bad legal candidate was taken.
+/// Rank actual flag overlaps before conflicts with the estimated lead corridor.
+/// The corridor can overlap the departure symbol even for a legal route.
 #[allow(clippy::too_many_arguments)]
 fn best_separated_candidate(
     request: &LabelRequest,
@@ -778,37 +791,29 @@ fn best_separated_candidate(
     remaining: &BTreeSet<(String, usize)>,
     idx: usize,
     separation: &mut dyn TerminalSeparation,
-) -> Option<(Pos2, f32, bool)> {
-    // Visual scoring is cheap; electrical separation may run an orthogonal
-    // router. The former loop called `is_separated` for every progressively
-    // better score encountered while walking preference order. In a crowded
-    // 50-symbol generated sheet that meant 12,342 router calls before seating
-    // ~100 terminals. Score first, then validate in exact result order:
-    // fewest conflicts wins, with original candidate rank as the tie-break.
-    // The first electrically legal item is therefore byte-for-byte the same
-    // winner the incremental loop would eventually retain.
-    let mut ranked: Vec<(usize, usize, Pos2, f32)> = candidates
+) -> Option<(Pos2, f32, (usize, usize))> {
+    // Score the geometry first so the router only checks candidates in
+    // preference order, stopping at the first electrically legal seat.
+    let mut ranked: Vec<_> = candidates
         .iter()
         .copied()
         .enumerate()
         .map(|(rank, (anchor, rotation))| {
-            let conflicts = occupied(request, rect_of, anchor, rotation)
-                .into_iter()
-                .map(|rect| {
-                    blocked
-                        .iter()
-                        .filter(|other| other.blocks(&request.name, rect))
-                        .count()
-                        + reserved_conflicts(rect, reserved, remaining, idx)
-                })
-                .sum::<usize>();
-            (conflicts, rank, anchor, rotation)
+            let conflicts = |rect| {
+                blocked
+                    .iter()
+                    .filter(|other| other.blocks(&request.name, rect))
+                    .count()
+                    + reserved_conflicts(rect, reserved, remaining, idx)
+            };
+            let [flag, lead] = occupied(request, rect_of, anchor, rotation);
+            ((conflicts(flag), conflicts(lead)), rank, anchor, rotation)
         })
         .collect();
     ranked.sort_by_key(|(conflicts, rank, _, _)| (*conflicts, *rank));
     for (conflicts, _, anchor, rotation) in ranked {
         if separation.is_separated(idx, anchor, rotation) {
-            return Some((anchor, rotation, conflicts != 0));
+            return Some((anchor, rotation, conflicts));
         }
     }
     None
@@ -1286,13 +1291,31 @@ mod tests {
             candidates_for(&requests[0])
                 .into_iter()
                 .map(|(anchor, _)| anchor)
-                .filter(|anchor| anchor.distance(Pos2::ZERO) > GRID_PX * 1.5)
+                .chain(std::iter::once(Pos2::ZERO))
+                .filter(|anchor| *anchor != pos2(GRID_PX, 0.0))
                 .collect(),
         );
         let placed = place_labels(&requests, &[LabelObstacle::fixed(blocker)], &mut separation);
         let placed = placed[0].expect("the far ladder has a clear seat");
-        assert_ne!(placed.anchor, pos2(GRID_PX, 0.0));
+        assert_ne!(placed.anchor, Pos2::ZERO);
+        assert!(candidates_for(&requests[0])
+            .iter()
+            .all(|(anchor, _)| *anchor != placed.anchor));
         assert!(!placed.forced);
+    }
+
+    #[test]
+    fn equally_blocked_far_seats_keep_the_preferred_anchor() {
+        let requests = vec![LabelRequest {
+            shape: LabelShape::Power,
+            ..request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))
+        }];
+        let blocker = LabelObstacle::fixed(Rect::EVERYTHING);
+        let mut separation = Refuse::nothing();
+        let placed = place_labels(&requests, &[blocker], &mut separation);
+        let placed = placed[0].expect("all seats are electrically permitted");
+        assert!(placed.forced);
+        assert_eq!(placed.anchor, pos2(GRID_PX, 0.0));
     }
 
     /// A label must not park on a still-unplaced terminal's one grid of exit.

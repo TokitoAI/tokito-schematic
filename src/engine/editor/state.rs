@@ -6839,6 +6839,7 @@ struct TerminalSeparator<'a> {
     /// electrical check ran on, rather than a re-route that merely ought to
     /// match.
     accepted: Vec<Vec<WireSegment>>,
+    accepted_flags: Vec<(Uuid, Rect)>,
     fixed_obstacles: Vec<crate::core::Rect>,
     route_bounds: crate::core::Rect,
 }
@@ -6854,6 +6855,7 @@ impl<'a> TerminalSeparator<'a> {
             obstacles: None,
             departure_blocked: None,
             accepted: Vec::new(),
+            accepted_flags: Vec::new(),
             fixed_obstacles: editor.generated_fixed_obstacles(),
             route_bounds: editor.generated_route_bounds(),
         }
@@ -6936,6 +6938,15 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         // obstacle set carries those wires too, but as a *soft* conflict a
         // forced placement is allowed to accept; a flag sitting on foreign
         // copper reads as a connection that is not there, so here it is hard.
+        // Clear the routed lead against flags already seated on other nets.
+        if self.accepted_flags.iter().any(|(net_id, flag)| {
+            *net_id != terminal.net_id
+                && segments
+                    .iter()
+                    .any(|seg| flag.intersects(lp::wire_world_rect(seg)))
+        }) {
+            return false;
+        }
         let flag = lp::terminal_world_rect(
             &terminal.net,
             terminal_label_shape(terminal),
@@ -6949,7 +6960,7 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         separated
     }
 
-    fn accept(&mut self, idx: usize, anchor: Pos2, _rotation_deg: f32) {
+    fn accept(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) {
         let segments = if anchor.distance(self.terminals[idx].origin) <= 0.5 {
             Vec::new()
         } else {
@@ -6957,6 +6968,16 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         };
         self.wire_segments.extend(segments.iter().cloned());
         self.accepted.push(segments);
+        let terminal = &self.terminals[idx];
+        self.accepted_flags.push((
+            terminal.net_id,
+            lp::terminal_world_rect(
+                &terminal.net,
+                terminal_label_shape(terminal),
+                anchor,
+                rotation_deg,
+            ),
+        ));
         // The sheet just grew, so every cached obstacle set is stale.
         self.obstacles = None;
         self.departure_blocked = None;
