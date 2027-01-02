@@ -20,10 +20,24 @@ use egui::{Pos2, Rect, Vec2};
 
 use crate::engine::editor::viewport::Viewport;
 use crate::layout::canvas::{
-    display_pins_for_symbol, for_each_display_pin_name, Junction, PinEndpoint, Sym, WireSegment,
+    display_pins_for_symbol, for_each_display_pin_name, Junction, PinEndpoint, Sym, TextItem,
+    WireSegment,
 };
 
 use super::state::SchematicEditor;
+
+/// The painted text on screen, never too small to click.
+pub fn text_pick_rect(text: &TextItem, viewport: &Viewport, origin: Pos2) -> Rect {
+    let world = text.world_rect();
+    let drawn = Rect::from_min_max(
+        viewport.world_to_screen(origin, world.min),
+        viewport.world_to_screen(origin, world.max),
+    );
+    drawn.union(Rect::from_center_size(
+        drawn.center(),
+        Vec2::new(36.0, 22.0),
+    ))
+}
 
 /// Pin hit radius in screen pixels.
 pub const PIN_HIT_RADIUS: f32 = 12.0;
@@ -335,10 +349,25 @@ pub fn enumerate_pickables(
 
     for (index, label) in editor.net_labels.iter().enumerate() {
         let p = viewport.world_to_screen(origin, label.pos);
+        let mut rect = Rect::from_center_size(p, Vec2::new(64.0, 48.0));
+        if label.text_height_nm.is_some() {
+            let world = crate::layout::label_placement::sized_label_world_rect(
+                &label.name,
+                label.kind,
+                label.shape,
+                label.text_height_nm,
+                label.pos,
+                label.rotation_deg,
+            );
+            rect = Rect::from_two_pos(
+                viewport.world_to_screen(origin, world.min),
+                viewport.world_to_screen(origin, world.max),
+            );
+        }
         out.push(Pickable {
             kind: PickKind::NetLabel,
             index,
-            shape: Shape::Rect(Rect::from_center_size(p, Vec2::new(64.0, 48.0))),
+            shape: Shape::Rect(rect),
             extra: PickExtra::None,
         });
     }
@@ -412,12 +441,10 @@ pub fn enumerate_pickables(
     }
 
     for (index, text) in editor.text_items.iter().enumerate() {
-        let p = viewport.world_to_screen(origin, text.pos);
-        let width = (text.text.len() as f32 * 8.0).max(36.0);
         out.push(Pickable {
             kind: PickKind::TextItem,
             index,
-            shape: Shape::Rect(Rect::from_min_size(p, Vec2::new(width, 22.0))),
+            shape: Shape::Rect(text_pick_rect(text, viewport, origin)),
             extra: PickExtra::None,
         });
     }

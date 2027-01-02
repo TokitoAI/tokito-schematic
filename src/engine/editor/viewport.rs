@@ -68,6 +68,11 @@ impl Viewport {
         empty_bounds: Rect,
     ) {
         let bounds = content_bounds(snap).unwrap_or(empty_bounds);
+        self.fit_bounds(view_rect, origin, bounds);
+    }
+
+    /// Frame `bounds` (world units, padding included) in the view.
+    pub(crate) fn fit_bounds(&mut self, view_rect: Rect, origin: Pos2, bounds: Rect) {
         let w = bounds.width().max(80.0);
         let h = bounds.height().max(80.0);
         let margin = FIT_PADDING * 0.5;

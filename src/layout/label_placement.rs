@@ -47,7 +47,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::models::NetLabelKind;
+use crate::models::{GlobalLabelShape, NetLabelKind};
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
 
 use crate::layout::annot_metrics as annot;
@@ -177,23 +177,126 @@ const INK_HALF_WIDTH: f32 = crate::layout::canvas::WIRE_WIDTH_WORLD * 0.5;
 /// (tokito#667 Phase 3/4).
 ///
 /// The extents are **asymmetric about the wire axis**, because the graphics
-/// are. A local label draws its triangle and its name entirely ABOVE the wire
+/// are. A native local label draws its triangle and name entirely ABOVE the wire
 /// and nothing at all below it; modelling that as a symmetric `±14` box was
 /// wrong in both directions at once — it under-reported the top (the name's
 /// galley reaches 26 units up, not 14) while reserving 14 units of empty space
 /// underneath that no ink ever occupies.
 pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_deg: f32) -> Rect {
+    label_world_rect_with_shape(name, kind, None, anchor, rotation_deg)
+}
+
+/// Nominal space for a global label's name, including wide glyphs. The
+/// painter can grow this when the actual font needs additional space.
+pub fn global_label_text_size(name: &str) -> Vec2 {
+    vec2(
+        name.chars().count() as f32 * annot::LABEL_TEXT_SIZE,
+        text_height(annot::LABEL_TEXT_SIZE),
+    )
+}
+
+/// How much larger than the default a label draws. The outline, the offsets
+/// and the name all grow by this. A label with no authored height is 1.
+pub fn label_text_scale(kind: NetLabelKind, text_height_nm: Option<u32>) -> f32 {
+    let default = match kind {
+        NetLabelKind::Hierarchical => annot::SMALL_TEXT_SIZE,
+        _ => annot::LABEL_TEXT_SIZE,
+    };
+    text_height_nm.map_or(1.0, |nm| {
+        nm as f32 / 1e6 * crate::layout::canvas::sch_world_per_mm() / default
+    })
+}
+
+/// Global flag outline and text placement in drawing units. Rotation is
+/// clockwise from the wire-facing axis, so the body is behind the anchor.
+pub struct GlobalLabelGeometry {
+    pub outline: [Pos2; 6],
+    pub text_center: Pos2,
+    pub text_angle: f32,
+}
+
+pub fn global_label_geometry(
+    shape: GlobalLabelShape,
+    anchor: Pos2,
+    rotation_deg: f32,
+    text_size: Vec2,
+    scale: f32,
+) -> GlobalLabelGeometry {
+    let padding = 4.0 * scale;
+    let half_height = text_size.y * 0.5 + padding;
+    let near = match shape {
+        GlobalLabelShape::Input | GlobalLabelShape::Bidirectional | GlobalLabelShape::TriState => {
+            half_height
+        }
+        _ => 0.0,
+    };
+    let far_tip = match shape {
+        GlobalLabelShape::Output | GlobalLabelShape::Bidirectional | GlobalLabelShape::TriState => {
+            half_height
+        }
+        _ => 0.0,
+    };
+    let body_length = text_size.x + 2.0 * padding;
+    let far = near + body_length;
+    // The wire-facing axis is an authored quarter-turn. Exact basis vectors
+    // keep every outline vertex on or behind the connection plane.
+    let direction = match (rotation_deg.rem_euclid(360.0) / 90.0).round() as i32 % 4 {
+        1 => Vec2::Y,
+        2 => -Vec2::X,
+        3 => -Vec2::Y,
+        _ => Vec2::X,
+    };
+    let across = vec2(-direction.y, direction.x);
+    let point = |back, cross| anchor - direction * back + across * cross;
+    GlobalLabelGeometry {
+        outline: [
+            anchor,
+            point(near, -half_height),
+            point(far, -half_height),
+            point(far + far_tip, 0.0),
+            point(far, half_height),
+            point(near, half_height),
+        ],
+        text_center: point(near + body_length * 0.5, 0.0),
+        // Vertical text reads bottom-to-top on either side of the wire.
+        text_angle: if direction.x == 0.0 {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        },
+    }
+}
+
+pub fn label_world_rect_with_shape(
+    name: &str,
+    kind: NetLabelKind,
+    shape: Option<GlobalLabelShape>,
+    anchor: Pos2,
+    rotation_deg: f32,
+) -> Rect {
+    sized_label_world_rect(name, kind, shape, None, anchor, rotation_deg)
+}
+
+/// [`label_world_rect_with_shape`] for a label with an authored text height.
+pub fn sized_label_world_rect(
+    name: &str,
+    kind: NetLabelKind,
+    shape: Option<GlobalLabelShape>,
+    text_height_nm: Option<u32>,
+    anchor: Pos2,
+    rotation_deg: f32,
+) -> Rect {
+    let scale = label_text_scale(kind, text_height_nm);
     let (back, forward, up, down) = match kind {
         NetLabelKind::Global => {
-            // Arrowhead + stub behind; name `LEFT_CENTER` forward, so its
-            // galley straddles the axis.
-            let half_text = text_height(annot::LABEL_TEXT_SIZE) * 0.5;
-            (
-                annot::GLOBAL_BACK + annot::GLOBAL_STUB,
-                annot::GLOBAL_TEXT_LEAD + text_width(name, annot::LABEL_TEXT_SIZE),
-                annot::GLOBAL_HALF_HEIGHT.max(half_text),
-                annot::GLOBAL_HALF_HEIGHT.max(half_text),
-            )
+            let geometry = global_label_geometry(
+                shape.unwrap_or_default(),
+                anchor,
+                rotation_deg,
+                global_label_text_size(name) * scale,
+                scale,
+            );
+            return Rect::from_points(&geometry.outline).expand(INK_HALF_WIDTH);
         }
         NetLabelKind::Hierarchical => {
             // A box drawn forward and DOWN from the anchor, name inside it.
@@ -206,6 +309,13 @@ pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_d
                     .max(annot::HIER_TEXT_INSET.y + text_height(annot::SMALL_TEXT_SIZE)),
             )
         }
+        NetLabelKind::Local if text_height_nm.is_some() => (
+            0.0,
+            text_width(name, annot::LABEL_TEXT_SIZE),
+            annot::LABEL_TEXT_SIZE * annot::AUTHORED_LOCAL_CLEARANCE_EM
+                + text_height(annot::LABEL_TEXT_SIZE),
+            0.0,
+        ),
         NetLabelKind::Local | NetLabelKind::NetClassDirective => {
             // Triangle behind the anchor, name `LEFT_BOTTOM` above it: the
             // galley grows UPWARD from the `LOCAL_TEXT_BASELINE` baseline.
@@ -218,7 +328,15 @@ pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_d
             )
         }
     };
-    oriented_rect(anchor, rotation_deg, back, forward, up, down).expand(INK_HALF_WIDTH)
+    oriented_rect(
+        anchor,
+        rotation_deg,
+        back * scale,
+        forward * scale,
+        up * scale,
+        down * scale,
+    )
+    .expand(INK_HALF_WIDTH)
 }
 
 /// Axis-aligned world rect a power symbol occupies (name text included).
@@ -1317,6 +1435,81 @@ mod tests {
             let request = request("a", "EN", Pos2::ZERO, exit);
             let placed = place_all(&[request], &[]);
             assert_eq!(placed[0].rotation_deg, expected_rotation);
+        }
+    }
+
+    #[test]
+    fn global_label_shape_and_text_stay_behind_the_wire_at_all_rotations() {
+        use GlobalLabelShape::*;
+        for (shape, near_point, far_point) in [
+            (Input, true, false),
+            (Output, false, true),
+            (Bidirectional, true, true),
+            (TriState, true, true),
+            (Passive, false, false),
+        ] {
+            for (rotation, wire) in [
+                (0.0, Vec2::X),
+                (90.0, Vec2::Y),
+                (180.0, -Vec2::X),
+                (270.0, -Vec2::Y),
+            ] {
+                for name in ["A", "WWWWWWWWWWWWWWWWWWWWWWWW"] {
+                    let size = global_label_text_size(name);
+                    let geometry = global_label_geometry(shape, Pos2::ZERO, rotation, size, 1.0);
+                    let back = |p: Pos2| -p.to_vec2().dot(wire);
+                    let [tip, near, far, end, _, _] = geometry.outline;
+                    assert_eq!(tip, Pos2::ZERO);
+                    assert!(geometry.outline.into_iter().all(|p| back(p) >= 0.0));
+                    assert_eq!(back(near) > 0.0, near_point);
+                    assert_eq!(back(end) > back(far), far_point);
+                    assert!(back(geometry.text_center) - size.x * 0.5 > back(near));
+                    assert!(back(geometry.text_center) + size.x * 0.5 < back(far));
+                    assert_eq!(geometry.text_angle == 0.0, wire.y == 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_height_scales_the_outline_and_absent_height_keeps_the_default() {
+        let wpm = crate::layout::canvas::sch_world_per_mm();
+        let kind = NetLabelKind::Global;
+        assert_eq!(label_text_scale(kind, None), 1.0);
+        let scale = label_text_scale(kind, Some(1_270_000));
+        assert!((scale * annot::LABEL_TEXT_SIZE - 1.27 * wpm).abs() < 1e-3);
+        for rotation in [0.0, 90.0, 180.0, 270.0] {
+            let rect =
+                |height| sized_label_world_rect("SDA", kind, None, height, Pos2::ZERO, rotation);
+            let (small, large) = (rect(None), rect(Some(1_270_000)));
+            let pad = 2.0 * INK_HALF_WIDTH;
+            assert!((large.width() - pad - (small.width() - pad) * scale).abs() < 0.01);
+            assert!((large.height() - pad - (small.height() - pad) * scale).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn authored_local_label_bounds_clear_adjacent_wire_in_all_orientations() {
+        let anchor = Pos2::ZERO;
+        let font = 1.27 * crate::layout::canvas::sch_world_per_mm();
+        for (rotation, forward, above) in [
+            (0.0, Vec2::X, -Vec2::Y),
+            (90.0, Vec2::Y, -Vec2::X),
+            (180.0, -Vec2::X, -Vec2::Y),
+            (270.0, -Vec2::Y, -Vec2::X),
+        ] {
+            let rect = sized_label_world_rect(
+                "USB_FTDI_N",
+                NetLabelKind::Local,
+                None,
+                Some(1_270_000),
+                anchor,
+                rotation,
+            );
+            assert!(rect.contains(anchor));
+            assert!(rect.contains(anchor + forward * font + above * font));
+            assert!(!rect.contains(anchor - forward * font));
+            assert!(!rect.contains(anchor + forward * font + above * (2.0 * font)));
         }
     }
 

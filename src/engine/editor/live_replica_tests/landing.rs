@@ -1624,6 +1624,9 @@ fn item_refs_name_each_kind_the_canvas_shows() {
         sheet.labels.insert(
             label_id,
             crate::core::NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: label_id,
                 name: "SIG_TEST".into(),
                 kind: crate::core::NetLabelKind::Local,

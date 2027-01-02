@@ -121,6 +121,7 @@ fn production_limits_accept_documents_past_old_sheet_embedded_and_string_caps() 
                 text: "T".repeat(65 * 1024 * 1024),
                 position: Point::ORIGIN,
                 rotation: Rotation::R0,
+                layout: None,
             },
         );
     assert!(big_text
@@ -282,6 +283,9 @@ fn wide_bus_vector_opens_connects_edits_saves_and_undoes_without_expanding() {
     doc.sheets.get_mut(&sid).unwrap().labels.insert(
         label_id,
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: label_id,
             name: "D500000".into(),
             kind: NetLabelKind::Local,
@@ -1181,6 +1185,9 @@ fn finding5_migration_competing_prefixed_labels_non_quadratic_and_exact() {
         parent.labels.insert(
             p1,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: p1,
                 name: format!("z/a{i:04}"),
                 kind: NetLabelKind::Hierarchical,
@@ -1192,6 +1199,9 @@ fn finding5_migration_competing_prefixed_labels_non_quadratic_and_exact() {
         parent.labels.insert(
             p2,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: p2,
                 name: format!("z/z/a{i:04}"),
                 kind: NetLabelKind::Hierarchical,
@@ -1206,6 +1216,9 @@ fn finding5_migration_competing_prefixed_labels_non_quadratic_and_exact() {
         child.labels.insert(
             low,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: low,
                 name: format!("z/a{i:04}"),
                 kind: NetLabelKind::Hierarchical,
@@ -1216,6 +1229,9 @@ fn finding5_migration_competing_prefixed_labels_non_quadratic_and_exact() {
         child.labels.insert(
             high,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: high,
                 name: format!("z/a{i:04}"),
                 kind: NetLabelKind::Hierarchical,

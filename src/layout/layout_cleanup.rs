@@ -1583,7 +1583,7 @@ pub fn body_rect(sym: &Sym) -> Rect {
 /// a placement clearance so greedy that every pin sits inside it by
 /// construction.
 ///
-/// Geometry mirrors `native::base_symbols::paint_symbol_fields_lod` exactly:
+/// Geometry mirrors the one-line caption of `native::base_symbols`:
 /// the anchor is one field-height outside the **unrotated** body half-extent
 /// (which is what `editor::render` hands the painter as `bounds_half`), pushed
 /// through the symbol's orientation, and the galley is drawn `CENTER_BOTTOM`
@@ -1594,16 +1594,15 @@ pub fn body_rect(sym: &Sym) -> Rect {
 /// and the placement pass cannot disagree about how big a field band is — with
 /// the one deliberate difference that this reserves ONE line
 /// (`FIELD_LINE_HEIGHTS`) rather than the two-line stack, because that is
-/// what the LOD form paints. Like that function it uses the combined
+/// what the caption paints. Like that function it uses the combined
 /// `"RefDes · Value"` width unconditionally: when `value` is empty the painter
 /// draws the shorter ref-only line, and over-reporting a little is the safe
 /// direction for a collision bound.
 ///
-/// Above `FIELD_LOD_ZOOM` the painter instead honours the library's own field
-/// property positions, which this crate cannot see (`Sym` carries no
-/// properties). Those are conventionally the same band, and the defect this
-/// models happens at `request_zoom_fit()` — well inside the LOD path — so the
-/// LOD line is the one modelled.
+/// The painter uses the caption only for a symbol without usable field
+/// positions. Library positions are not visible here (`Sym` carries no
+/// properties) and are conventionally the same band, and positions imported
+/// with the symbol are not modelled.
 pub fn field_text_rect(sym: &Sym) -> Option<Rect> {
     if sym.ref_des.is_empty() && sym.value.is_empty() {
         return None;
@@ -1612,15 +1611,15 @@ pub fn field_text_rect(sym: &Sym) -> Option<Rect> {
     let field_h = SCH_FIELD_FONT_MM.max(0.9) * wpm;
     let combined_field = (sym.ref_des.chars().count() + sym.value.chars().count() + 3) as f32;
     let half_w = combined_field * field_h * MONO_FIELD_CHAR_WIDTH_EM * 0.5;
-    // ONE line, not `symbol_layout_half_extents`'s two-line stack: the LOD
-    // form composes `RefDes · Value` into a single galley. Reserving the stack
+    // ONE line, not `symbol_layout_half_extents`'s two-line stack: the
+    // caption composes `RefDes · Value` into a single galley. Reserving the stack
     // height here would block a grid and a half of empty drawing above every
     // symbol, and an obstacle that is too greedy pushes labels into worse
     // places just as surely as one that is too small lets them overprint.
     let line_h = field_h * FIELD_LINE_HEIGHTS;
 
     // `render.rs` passes the UNROTATED `symbol_hit_half_extents` as
-    // `bounds_half`, then `paint_symbol_fields_lod` rotates the offset built
+    // `bounds_half`, then the caption rotates the offset built
     // from it. Measuring the oriented extent here would put the band somewhere
     // the painter never draws it.
     let (_, unrotated_hy) = symbol_hit_half_extents(sym);

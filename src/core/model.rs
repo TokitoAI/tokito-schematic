@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::core::artwork::SheetArtwork;
 use crate::core::bus::BusName;
 use crate::core::geometry::{Grid, Mirror, Orientation, Point, Rotation, Vector};
 use crate::core::routing::Rect;
@@ -54,6 +55,7 @@ uuid_id!(LabelId);
 uuid_id!(PowerPortId);
 uuid_id!(NoConnectId);
 uuid_id!(TextId);
+uuid_id!(ArtworkId);
 uuid_id!(BusId);
 uuid_id!(MarkerId);
 uuid_id!(SheetSymbolId);
@@ -225,6 +227,10 @@ pub struct Sheet {
     /// a wire-attachable point. `#[serde(default)]` so pre-P5 documents load.
     #[serde(default)]
     pub bus_entries: BTreeMap<BusEntryId, BusEntry>,
+    /// Drawings and pictures with no electrical meaning. Left out when there
+    /// are none, so a document without artwork keeps its earlier JSON.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artwork: BTreeMap<ArtworkId, SheetArtwork>,
 }
 
 impl Sheet {
@@ -249,6 +255,7 @@ impl Sheet {
             hierarchical_ports: BTreeMap::new(),
             bus_paths: BTreeMap::new(),
             bus_entries: BTreeMap::new(),
+            artwork: BTreeMap::new(),
         }
     }
 }
@@ -457,13 +464,67 @@ pub enum NetLabelKind {
     NetClassDirective,
 }
 
+/// Electrical shape of a global label, independent of its placement orientation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalLabelShape {
+    #[default]
+    Input,
+    Output,
+    Bidirectional,
+    TriState,
+    Passive,
+}
+
+impl GlobalLabelShape {
+    pub fn from_kicad(value: &str) -> Option<Self> {
+        match value.as_bytes() {
+            b"input" => Some(Self::Input),
+            b"output" => Some(Self::Output),
+            b"bidirectional" => Some(Self::Bidirectional),
+            b"tri_state" => Some(Self::TriState),
+            b"passive" => Some(Self::Passive),
+            _ => None,
+        }
+    }
+
+    pub const fn as_kicad(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::Bidirectional => "bidirectional",
+            Self::TriState => "tri_state",
+            Self::Passive => "passive",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetLabel {
+    /// A KiCad local label eligible to join an attached same-sheet global label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kicad_global_scope: bool,
+    /// Authored glyph height in nanometres. Absent labels keep the default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height_nm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<GlobalLabelShape>,
     pub id: LabelId,
     pub name: String,
     pub kind: NetLabelKind,
     pub position: Point,
     pub orientation: Orientation,
+}
+
+impl NetLabel {
+    /// Electrical kind used for connectivity. Presentation uses `kind`.
+    pub(crate) fn electrical_kind(&self, has_attached_global: bool) -> NetLabelKind {
+        if self.kind == NetLabelKind::Local && self.kicad_global_scope && has_attached_global {
+            NetLabelKind::Global
+        } else {
+            self.kind
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +547,53 @@ pub struct TextItem {
     pub text: String,
     pub position: Point,
     pub rotation: Rotation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TextLayout>,
+}
+
+/// Which side of its text the anchor is on, along the reading direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextHAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Which side of its text the anchor is on, across the reading direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextVAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
+
+/// How text sits on its anchor. The default is how Tokito places a new note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextLayout {
+    pub h: TextHAlign,
+    pub v: TextVAlign,
+    /// Glyph height in nanometres, whole so documents stay comparable.
+    pub height_nm: u32,
+}
+
+impl Default for TextLayout {
+    fn default() -> Self {
+        Self {
+            h: TextHAlign::default(),
+            v: TextVAlign::default(),
+            height_nm: 1_270_000,
+        }
+    }
+}
+
+impl TextLayout {
+    pub fn height_mm(self) -> f64 {
+        f64::from(self.height_nm) / 1e6
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

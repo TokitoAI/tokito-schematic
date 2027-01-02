@@ -265,6 +265,9 @@ fn naming_sources_resolve_by_priority_and_report_conflicts() {
         sheet.labels.insert(
             id,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id,
                 name: name.into(),
                 kind,
@@ -318,6 +321,240 @@ fn junction_inference_scales_across_large_parallel_sheets() {
 }
 
 #[test]
+fn only_imported_local_label_joins_same_sheet_global_label() {
+    let (mut document, root_id) = document_with_sheet();
+    let other_id = SheetId::new("other");
+    document.sheets.insert(
+        other_id.clone(),
+        Sheet::empty(other_id.clone(), "Other", "/other"),
+    );
+    document.sheet_order.push(other_id.clone());
+
+    let local_symbol = simple_symbol(1_000, Point::new(0, 0));
+    let global_symbol = simple_symbol(1_001, Point::new(120, 0));
+    let root = document.sheets.get_mut(&root_id).unwrap();
+    root.symbols.insert(local_symbol.id, local_symbol);
+    root.symbols.insert(global_symbol.id, global_symbol);
+    for (id, name, kind, shape, position) in [
+        (
+            1_100,
+            "PDC_MISO",
+            NetLabelKind::Local,
+            None,
+            Point::new(0, 0),
+        ),
+        (
+            1_101,
+            "PDC_MISO",
+            NetLabelKind::Global,
+            Some(GlobalLabelShape::Output),
+            Point::new(120, 0),
+        ),
+    ] {
+        let id = LabelId::new(uuid(id));
+        root.labels.insert(
+            id,
+            NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape,
+                id,
+                name: name.into(),
+                kind,
+                position,
+                orientation: Orientation::Right,
+            },
+        );
+    }
+
+    let other_symbol = simple_symbol(1_002, Point::new(0, 0));
+    let other = document.sheets.get_mut(&other_id).unwrap();
+    other.symbols.insert(other_symbol.id, other_symbol);
+    let other_label = LabelId::new(uuid(1_102));
+    other.labels.insert(
+        other_label,
+        NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
+            id: other_label,
+            name: "PDC_MISO".into(),
+            kind: NetLabelKind::Local,
+            position: Point::new(0, 0),
+            orientation: Orientation::Right,
+        },
+    );
+
+    let pin_net = |snapshot: &ConnectivitySnapshot, id: u128| {
+        snapshot.pin_nets[&PinIdentity {
+            symbol: SymbolId::new(uuid(id)),
+            key: PinKey::new("1"),
+        }]
+    };
+    let native_snapshot = ConnectivitySnapshot::build(&document);
+    assert_ne!(
+        pin_net(&native_snapshot, 1_000),
+        pin_net(&native_snapshot, 1_001),
+        "a native Local label must stay isolated from a same-named Global label"
+    );
+
+    let local_label = LabelId::new(uuid(1_100));
+    document
+        .sheets
+        .get_mut(&root_id)
+        .unwrap()
+        .labels
+        .get_mut(&local_label)
+        .unwrap()
+        .kicad_global_scope = true;
+
+    let snapshot = ConnectivitySnapshot::build(&document);
+    let local_net = pin_net(&snapshot, 1_000);
+    let global_net = pin_net(&snapshot, 1_001);
+    let other_net = pin_net(&snapshot, 1_002);
+    assert_eq!(
+        local_net, global_net,
+        "an imported Local label joins a same-named Global label on its sheet"
+    );
+    let joined = &snapshot.nets[&local_net];
+    assert_eq!(joined.name.as_deref(), Some("PDC_MISO"));
+    assert_eq!(joined.name_source, Some(NameSource::Global));
+    assert_eq!(joined.pins.len(), 2);
+    assert!(
+        !snapshot.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            ConnectivityDiagnostic::ConflictingNames { .. }
+        )),
+        "{:?}",
+        snapshot.diagnostics
+    );
+
+    assert_ne!(
+        other_net, local_net,
+        "a same-named Local label on another sheet must stay isolated"
+    );
+    let isolated = &snapshot.nets[&other_net];
+    assert_eq!(isolated.name.as_deref(), Some("PDC_MISO"));
+    assert_eq!(isolated.name_source, Some(NameSource::Local));
+    assert_eq!(isolated.pins.len(), 1);
+    assert_eq!(
+        document.sheets[&root_id].labels[&local_label].kind,
+        NetLabelKind::Local
+    );
+    assert_eq!(
+        document.sheets[&root_id].labels[&LabelId::new(uuid(1_101))].shape,
+        Some(GlobalLabelShape::Output)
+    );
+    assert_eq!(
+        document.sheets[&other_id].labels[&other_label].kind,
+        NetLabelKind::Local
+    );
+
+    let foreign_global = document
+        .sheets
+        .get_mut(&other_id)
+        .unwrap()
+        .labels
+        .get_mut(&other_label)
+        .unwrap();
+    foreign_global.kind = NetLabelKind::Global;
+    let global_label = LabelId::new(uuid(1_101));
+    for edit in ["rename", "detach", "remove", "paste"] {
+        let mut edited = document.clone();
+        let root = edited.sheets.get_mut(&root_id).unwrap();
+        match edit {
+            "rename" => {
+                root.labels.get_mut(&local_label).unwrap().name = "RENAMED".into();
+                edited
+                    .sheets
+                    .get_mut(&other_id)
+                    .unwrap()
+                    .labels
+                    .get_mut(&other_label)
+                    .unwrap()
+                    .name = "RENAMED".into();
+            }
+            "detach" => {
+                root.labels.get_mut(&global_label).unwrap().position = Point::new(500, 500);
+            }
+            "remove" => {
+                root.labels.remove(&global_label);
+            }
+            "paste" => {
+                let mut pasted = root.labels[&local_label].clone();
+                pasted.id = LabelId::new(uuid(1_103));
+                pasted.position = Point::new(120, 0);
+                root.labels.clear();
+                root.labels.insert(pasted.id, pasted);
+            }
+            _ => unreachable!(),
+        }
+        let snapshot = ConnectivitySnapshot::build(&edited);
+        let local_pin = if edit == "paste" { 1_001 } else { 1_000 };
+        let local_net = pin_net(&snapshot, local_pin);
+        assert_ne!(local_net, pin_net(&snapshot, 1_002), "{edit}");
+        assert_eq!(
+            snapshot.nets[&local_net].name_source,
+            Some(NameSource::Local),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn local_labels_on_different_sheets_never_join_without_a_same_sheet_global() {
+    let (mut document, root_id) = document_with_sheet();
+    let other_id = SheetId::new("other");
+    document.sheets.insert(
+        other_id.clone(),
+        Sheet::empty(other_id.clone(), "Other", "/other"),
+    );
+    document.sheet_order.push(other_id.clone());
+
+    for (sheet_id, symbol_id, label_id) in [(&root_id, 1_200, 1_210), (&other_id, 1_201, 1_211)] {
+        let symbol = simple_symbol(symbol_id, Point::new(0, 0));
+        let sheet = document.sheets.get_mut(sheet_id).unwrap();
+        sheet.symbols.insert(symbol.id, symbol);
+        let id = LabelId::new(uuid(label_id));
+        sheet.labels.insert(
+            id,
+            NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
+                id,
+                name: "LOCAL_ONLY".into(),
+                kind: NetLabelKind::Local,
+                position: Point::new(0, 0),
+                orientation: Orientation::Right,
+            },
+        );
+    }
+
+    let snapshot = ConnectivitySnapshot::build(&document);
+    let net_of = |id: u128| {
+        snapshot.pin_nets[&PinIdentity {
+            symbol: SymbolId::new(uuid(id)),
+            key: PinKey::new("1"),
+        }]
+    };
+    let root_net = net_of(1_200);
+    let other_net = net_of(1_201);
+    assert_ne!(
+        root_net, other_net,
+        "Local labels are sheet-scoped without a same-sheet Global bridge"
+    );
+    assert_eq!(
+        snapshot.nets[&root_net].name_source,
+        Some(NameSource::Local)
+    );
+    assert_eq!(
+        snapshot.nets[&other_net].name_source,
+        Some(NameSource::Local)
+    );
+}
+
+#[test]
 fn isolated_pin_is_a_component_and_accepts_direct_names() {
     let (mut document, sheet_id) = document_with_sheet();
     let symbol = simple_symbol(98, Point::new(120, 80));
@@ -328,6 +565,9 @@ fn isolated_pin_is_a_component_and_accepts_direct_names() {
     sheet.labels.insert(
         label_id,
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: label_id,
             name: "DIRECT".into(),
             kind: NetLabelKind::Local,

@@ -10,7 +10,7 @@ use crate::services::schematic_validate::{erc_light_on_nets, ErcEndpoints, ErcMe
 use egui::{Pos2, Vec2};
 
 use crate::layout::canvas::{
-    effective_pin_layout, sym_offset_to_world, symbol_pin_world, PinEndpoint, Sym,
+    effective_pin_layout, sym_offset_to_world, try_symbol_pin_world, PinEndpoint, Sym,
     PIN_ATTACH_RADIUS,
 };
 
@@ -41,25 +41,35 @@ fn sheet_erc(
     editor: &SchematicEditor,
     endpoints: &ErcEndpoints,
 ) -> Vec<crate::models::ErcViolation> {
-    let marked = collect_no_connect_pins(editor, effective_pin_layout);
+    let mut marked = collect_no_connect_pins(editor, effective_pin_layout);
     // Connectivity is committed, but the canvas can have pending edits to
     // pin names, types and offsets. Only project possible stacks.
     let mut candidates = SchematicDocument::empty();
     let cache = HashMap::new();
     for symbol in &editor.symbols {
+        let symbol = super::sheets::symbol_to_document(symbol, &editor.active_sheet_id, &cache);
         let mut sites = HashSet::new();
         if symbol
-            .pin_layout
+            .pins
             .iter()
-            .any(|(_, x, y)| !sites.insert((x.to_bits(), y.to_bits())))
+            .any(|pin| !sites.insert(crate::models::point_key(symbol.absolute_pin_position(pin))))
         {
-            candidates.symbols.push(super::sheets::symbol_to_document(
-                symbol,
-                &editor.active_sheet_id,
-                &cache,
-            ));
+            candidates.symbols.push(symbol);
         }
     }
+    candidates.no_connects = editor
+        .no_connects
+        .iter()
+        .map(|marker| crate::models::DocumentNoConnect {
+            id: marker.id,
+            sheet_id: editor.active_sheet_id.clone(),
+            position: crate::models::DocumentPoint {
+                x: f64::from(marker.pos.x),
+                y: f64::from(marker.pos.y),
+            },
+        })
+        .collect();
+    candidates.extend_erc_marked_pins(editor.core.connectivity(), &mut marked);
     let assignments = candidates.erc_stack_assignments(editor.core.connectivity(), &marked);
     let pin_types = collect_pin_types(editor);
     let (replace, nets) = editor_erc_nets(editor, &assignments, &marked, endpoints);
@@ -157,7 +167,7 @@ fn refresh_markers_from_violations(
     editor.erc_markers = violations
         .iter()
         .filter(|v| v.code != "ERC_MISSING_PART_ID")
-        .map(|v| violation_to_canvas_marker(v, editor))
+        .filter_map(|v| violation_to_canvas_marker(v, editor))
         .collect();
     editor
         .erc_markers
@@ -397,6 +407,7 @@ pub struct HierarchyErc {
 pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
     use crate::core::ConnectivityDiagnostic as D;
     let document = editor.core.document();
+    let active_sheet = editor.active_sheet_id.as_str();
     let mut entries = Vec::new();
     for diag in &editor.core.connectivity().diagnostics {
         let entry = match diag {
@@ -406,16 +417,23 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                 name,
                 ..
             } => {
-                let position = editor.sheet_symbols.iter().find_map(|ss| {
-                    (ss.id == sheet_symbol.0)
-                        .then(|| {
-                            ss.pins
-                                .iter()
-                                .find(|p| p.id == pin.0)
-                                .map(|p| ss.pin_pos(p))
+                let sheet = document
+                    .sheet_id_of_sheet_symbol(*sheet_symbol)
+                    .map(|s| s.0.clone());
+                let position = (sheet.as_deref() == Some(active_sheet))
+                    .then(|| {
+                        editor.sheet_symbols.iter().find_map(|ss| {
+                            (ss.id == sheet_symbol.0)
+                                .then(|| {
+                                    ss.pins
+                                        .iter()
+                                        .find(|p| p.id == pin.0)
+                                        .map(|p| ss.pin_pos(p))
+                                })
+                                .flatten()
                         })
-                        .flatten()
-                });
+                    })
+                    .flatten();
                 HierarchyErc {
                     code: "ERC_UNBOUND_SHEET_PIN",
                     message: format!(
@@ -423,19 +441,22 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                     ),
                     name: Some(name.clone()),
                     position,
-                    sheet: document
-                        .sheet_id_of_sheet_symbol(*sheet_symbol)
-                        .map(|s| s.0.clone()),
+                    sheet,
                 }
             }
             D::UnboundHierarchicalPort {
                 port, child, name, ..
             } => {
-                let position = editor
-                    .hier_ports
-                    .iter()
-                    .find(|p| p.id == port.0)
-                    .map(|p| p.pos);
+                let sheet = child.0.clone();
+                let position = (sheet == active_sheet)
+                    .then(|| {
+                        editor
+                            .hier_ports
+                            .iter()
+                            .find(|p| p.id == port.0)
+                            .map(|p| p.pos)
+                    })
+                    .flatten();
                 HierarchyErc {
                     code: "ERC_UNBOUND_HIER_PORT",
                     message: format!(
@@ -443,7 +464,7 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                     ),
                     name: Some(name.clone()),
                     position,
-                    sheet: Some(child.0.clone()),
+                    sheet: Some(sheet),
                 }
             }
             D::MultipleSheetInstances { child, instances } => {
@@ -451,6 +472,15 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                     .sheet_symbols
                     .iter()
                     .find_map(|ss| instances.iter().any(|id| id.0 == ss.id).then_some(ss.pos));
+                let sheet = position
+                    .is_some()
+                    .then(|| active_sheet.to_string())
+                    .or_else(|| {
+                        instances
+                            .first()
+                            .and_then(|id| document.sheet_id_of_sheet_symbol(*id))
+                            .map(|s| s.0.clone())
+                    });
                 HierarchyErc {
                     code: "ERC_MULTIPLE_SHEET_INSTANCES",
                     message: format!(
@@ -460,10 +490,7 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                     ),
                     name: None,
                     position,
-                    sheet: instances
-                        .first()
-                        .and_then(|id| document.sheet_id_of_sheet_symbol(*id))
-                        .map(|s| s.0.clone()),
+                    sheet,
                 }
             }
             D::BusEntryMemberNotInBus {
@@ -472,11 +499,15 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
                 member,
                 ..
             } => {
-                let position = editor
-                    .bus_entries
-                    .iter()
-                    .find(|be| be.id == entry.0)
-                    .map(|be| be.wire_point);
+                let position = (sheet.0 == active_sheet)
+                    .then(|| {
+                        editor
+                            .bus_entries
+                            .iter()
+                            .find(|be| be.id == entry.0)
+                            .map(|be| be.wire_point)
+                    })
+                    .flatten();
                 HierarchyErc {
                     code: "ERC_BUS_ENTRY_MEMBER_NOT_IN_BUS",
                     message: format!(
@@ -489,19 +520,25 @@ pub fn hierarchy_erc_entries(editor: &SchematicEditor) -> Vec<HierarchyErc> {
             }
             D::BusThroughHierarchyUnsupported { sheet, name } => {
                 // Offender: a sheet-symbol pin or hierarchical port named like a bus.
-                let position = editor
-                    .hier_ports
-                    .iter()
-                    .find(|p| p.name == *name)
-                    .map(|p| p.pos)
-                    .or_else(|| {
-                        editor.sheet_symbols.iter().find_map(|ss| {
-                            ss.pins
-                                .iter()
-                                .find(|p| p.name == *name)
-                                .map(|p| ss.pin_pos(p))
-                        })
-                    });
+                // Match only on the diagnostic's own sheet: a same-named object on
+                // the active sheet is a different offender, not this warning's target.
+                let position = (sheet.0 == active_sheet)
+                    .then(|| {
+                        editor
+                            .hier_ports
+                            .iter()
+                            .find(|p| p.name == *name)
+                            .map(|p| p.pos)
+                            .or_else(|| {
+                                editor.sheet_symbols.iter().find_map(|ss| {
+                                    ss.pins
+                                        .iter()
+                                        .find(|p| p.name == *name)
+                                        .map(|p| ss.pin_pos(p))
+                                })
+                            })
+                    })
+                    .flatten();
                 HierarchyErc {
                     code: "ERC_BUS_THROUGH_HIERARCHY_UNSUPPORTED",
                     message: format!(
@@ -568,7 +605,9 @@ fn editor_erc_nets(
         let Some(&target) = editor.connectivity_pin_net.get(&pin_key(&stack.members[0])) else {
             continue;
         };
-        if editor.connectivity_net_names.get(&target) != Some(&stack.name)
+        // An unnamed net has no entry here and an empty stack name.
+        let target_name = editor.connectivity_net_names.get(&target);
+        if target_name.map_or("", String::as_str) != stack.name
             || stack.members.iter().any(|p| {
                 let key = pin_key(p);
                 no_connect.contains(&key) || editor.connectivity_pin_net.get(&key) != Some(&target)
@@ -673,50 +712,79 @@ fn editor_erc_nets(
     )
 }
 
-/// Map one ERC violation to a canvas marker at a sensible position.
+/// Map one ERC violation to a canvas marker when it has real geometry on
+/// the active sheet. Unlocatable diagnostics stay in the issues list only:
+/// they never get an invented canvas point.
 pub fn violation_to_canvas_marker(
     v: &crate::models::ErcViolation,
     editor: &SchematicEditor,
-) -> ErcMarkerOnCanvas {
-    let position = marker_position(v, editor);
-    ErcMarkerOnCanvas {
+) -> Option<ErcMarkerOnCanvas> {
+    let position = marker_position(v, editor)?;
+    Some(ErcMarkerOnCanvas {
         code: v.code.clone(),
         message: v.message.clone(),
         severity: format!("{:?}", v.severity).to_ascii_lowercase(),
         position,
         instance_ref: v.instance_ref.clone(),
         net_name: v.net_name.clone(),
-    }
+    })
 }
 
-fn marker_position(v: &crate::models::ErcViolation, editor: &SchematicEditor) -> Pos2 {
+/// World position of the active-sheet owner this violation names, or `None`.
+pub fn violation_canvas_position(
+    v: &crate::models::ErcViolation,
+    editor: &SchematicEditor,
+) -> Option<Pos2> {
+    marker_position(v, editor)
+}
+
+fn marker_position(v: &crate::models::ErcViolation, editor: &SchematicEditor) -> Option<Pos2> {
     if let Some(refdes) = &v.instance_ref {
-        if let Some(sym) = editor.symbols.iter().find(|s| s.ref_des == *refdes) {
-            if let Some(pin) = &v.pin_name {
-                return symbol_pin_world(sym, pin);
-            }
-            return sym.pos;
+        // An instance-backed diagnostic belongs to its owning symbol. If the
+        // owner is not on the active sheet, do not borrow same-named geometry
+        // on this sheet (tokito#581 sheet isolation).
+        let sym = editor
+            .symbols
+            .iter()
+            .find(|s| s.ref_des.trim() == refdes.trim())?;
+        if let Some(pin) = &v.pin_name {
+            // Follow the owner's real pin geometry (including repaired/placeholder
+            // layout that the renderer draws); a stale pin name is unlocatable.
+            return try_symbol_pin_world(sym, pin);
         }
+        return Some(sym.pos);
     }
     if let Some(net) = &v.net_name {
+        let net = net.trim();
+        if net.is_empty() {
+            return None;
+        }
         if let Some(seg) = editor
             .wire_segments
             .iter()
-            .find(|s| s.net.eq_ignore_ascii_case(net))
+            .find(|s| s.net.trim().eq_ignore_ascii_case(net))
         {
-            return Pos2::new(
+            return Some(Pos2::new(
                 (seg.start.x + seg.end.x) * 0.5,
                 (seg.start.y + seg.end.y) * 0.5,
-            );
+            ));
         }
-        if let Some(label) = editor.net_labels.iter().find(|l| l.name == *net) {
-            return label.pos;
+        if let Some(label) = editor
+            .net_labels
+            .iter()
+            .find(|l| l.name.trim().eq_ignore_ascii_case(net))
+        {
+            return Some(label.pos);
+        }
+        if let Some(power) = editor
+            .power_symbols
+            .iter()
+            .find(|p| p.name.trim().eq_ignore_ascii_case(net))
+        {
+            return Some(power.pos);
         }
     }
-    editor
-        .screen_rect
-        .map(|r| Pos2::new(r.min.x + 80.0, r.min.y + 80.0))
-        .unwrap_or(Pos2::new(120.0, 80.0))
+    None
 }
 
 struct ProjectedPin<'a> {
@@ -774,7 +842,7 @@ pub fn snap_segment_endpoint_to_pin(world: Pos2, symbols: &[Sym]) -> Option<(Pos
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::canvas::{PowerSymbol, Sym};
+    use crate::layout::canvas::{symbol_pin_world, PowerSymbol, Sym};
     use crate::models::MirrorMode;
 
     #[test]
@@ -1250,6 +1318,57 @@ mod tests {
     }
 
     #[test]
+    fn one_no_connect_covers_unwired_unnamed_stacked_pads_in_every_erc_path() {
+        for name in ["~", ""] {
+            let mut doc = isolated_resistor();
+            let symbol = &mut doc.symbols[0];
+            let offset = symbol.pins[0].offset;
+            for pin in &mut symbol.pins {
+                pin.name = name.into();
+                pin.electrical_type = crate::models::ElectricalPinType::Passive;
+                pin.offset = offset;
+            }
+            symbol.pins[1].offset.x += 0.125;
+            let key = symbol.pins[0].identity_key().to_owned();
+            mark_pin(&mut doc, &key);
+            check_erc_paths(&doc, &[]);
+        }
+    }
+
+    #[test]
+    fn stacked_pads_follow_their_unnamed_wire_in_every_erc_path() {
+        use crate::models::{DocumentPinAnchor, DocumentPoint, DocumentWireSegment};
+        let mut doc = isolated_resistor();
+        let r = &mut doc.symbols[0];
+        let offset = r.pins[0].offset;
+        for pin in &mut r.pins {
+            pin.name = "SHIELD".into();
+            pin.offset = offset;
+        }
+        let start = r.absolute_pin_position(&r.pins[0]);
+        doc.wire_segments.push(DocumentWireSegment {
+            id: uuid::Uuid::new_v4(),
+            sheet_id: r.sheet_id.clone(),
+            start,
+            end: DocumentPoint {
+                x: start.x + 120.,
+                y: start.y,
+            },
+            start_pin: Some(DocumentPinAnchor {
+                symbol_id: Some(r.id),
+                ref_des: r.ref_des.clone(),
+                pin_name: r.pins[0].identity_key().into(),
+            }),
+            end_pin: None,
+            start_hier: None,
+            end_hier: None,
+            net_id: None,
+            net_name: None,
+        });
+        check_erc_paths(&doc, &[]);
+    }
+
+    #[test]
     fn fully_marked_symbol_still_has_pins_1722() {
         let mut doc = isolated_resistor();
         mark_pin(&mut doc, "1");
@@ -1379,6 +1498,9 @@ mod tests {
         let mut doc = named_stub();
         let r = doc.symbols.iter().find(|s| s.ref_des == "R1").unwrap();
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: uuid::Uuid::from_u128(995),
             sheet_id: r.sheet_id.clone(),
             position: r
@@ -1470,7 +1592,7 @@ mod tests {
         let markers: Vec<_> = findings
             .iter()
             .filter(|v| v.code == "ERC_INPUT_NOT_DRIVEN")
-            .map(|v| violation_to_canvas_marker(v, &editor))
+            .filter_map(|v| violation_to_canvas_marker(v, &editor))
             .collect();
         assert_eq!(markers.len(), 2);
         assert_ne!(markers[0].net_name, markers[1].net_name);
@@ -1931,6 +2053,9 @@ mod tests {
         sheet.labels.insert(
             label,
             sc::NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: label,
                 name: "VIN".into(),
                 kind: sc::NetLabelKind::Local,
@@ -1972,5 +2097,232 @@ mod tests {
             vec![sc::Point::new(400, 0)],
             "a no-connect flag marks an end open on purpose"
         );
+    }
+
+    fn warning_violation(
+        code: &str,
+        instance_ref: Option<&str>,
+        net_name: Option<&str>,
+        pin_name: Option<&str>,
+    ) -> crate::models::ErcViolation {
+        crate::models::ErcViolation {
+            code: code.into(),
+            severity: crate::models::ErcSeverity::Warning,
+            message: format!("{code} marker"),
+            detail: None,
+            instance_ref: instance_ref.map(str::to_owned),
+            net_name: net_name.map(str::to_owned),
+            pin_name: pin_name.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn stranded_usb_c_markers_sit_on_their_owning_pins_581() {
+        let sym = usb_c_stranded_receptacle();
+        let pins: Vec<Pos2> = sym
+            .pins
+            .iter()
+            .map(|pin| symbol_pin_world(&sym, pin))
+            .collect();
+        let mut editor = SchematicEditor {
+            symbols: vec![sym],
+            ..SchematicEditor::default()
+        };
+        editor.screen_rect = Some(egui::Rect::from_min_size(
+            Pos2::new(360.0, 240.0),
+            Vec2::new(900.0, 600.0),
+        ));
+        editor.viewport.pan = Vec2::new(-1800.0, 720.0);
+        editor.viewport.zoom = 2.5;
+        assert!(editor.commit_projection());
+        refresh_live_erc_markers(&mut editor);
+
+        let markers: Vec<_> = editor
+            .erc_markers
+            .iter()
+            .filter(|marker| marker.code == "ERC_SINGLE_PIN_NET")
+            .collect();
+        assert_eq!(markers.len(), 12);
+        for marker in markers {
+            assert!(
+                pins.contains(&marker.position),
+                "marker {:?} must sit on an owning J1 pin, not a net midpoint or screen point",
+                marker.position
+            );
+        }
+        assert!(!editor
+            .erc_markers
+            .iter()
+            .any(|marker| marker.position == Pos2::new(440.0, 320.0)));
+    }
+
+    #[test]
+    fn marker_follows_owner_pin_in_world_space_under_pan_and_zoom_581() {
+        let mut symbol = resistor("R1", 120.0, -80.0);
+        symbol.rotation_deg = 90.0;
+        symbol.mirror = MirrorMode::X;
+        let expected = symbol_pin_world(&symbol, "1");
+        let mut editor = SchematicEditor {
+            symbols: vec![symbol],
+            ..SchematicEditor::default()
+        };
+        editor
+            .wire_segments
+            .push(crate::layout::canvas::WireSegment::new(
+                Pos2::new(-1200.0, -1200.0),
+                Pos2::new(-800.0, -1200.0),
+                "SIG",
+            ));
+        editor.screen_rect = Some(egui::Rect::from_min_size(
+            Pos2::new(400.0, 300.0),
+            Vec2::new(800.0, 600.0),
+        ));
+        editor.viewport.pan = Vec2::new(-1500.0, 700.0);
+        editor.viewport.zoom = 2.25;
+        let violation = warning_violation("ERC_SINGLE_PIN_NET", Some("R1"), Some("SIG"), Some("1"));
+
+        let marker = violation_to_canvas_marker(&violation, &editor).unwrap();
+        assert_eq!(marker.position, expected);
+        assert_eq!(
+            violation_canvas_position(&violation, &editor),
+            Some(expected)
+        );
+
+        // Pan, zoom and window-size changes do not move a world-space owner pin.
+        editor.viewport.pan = Vec2::new(2100.0, -940.0);
+        editor.viewport.zoom = 0.5;
+        editor.screen_rect = Some(egui::Rect::from_min_size(
+            Pos2::new(20.0, 30.0),
+            Vec2::new(640.0, 480.0),
+        ));
+        refresh_markers_from_violations(&mut editor, vec![violation]);
+        assert_eq!(editor.erc_markers.len(), 1);
+        assert_eq!(editor.erc_markers[0].position, expected);
+    }
+
+    #[test]
+    fn off_sheet_or_unlocatable_erc_stays_list_only_581() {
+        let mut editor = SchematicEditor {
+            symbols: vec![resistor("R1", 0.0, 0.0)],
+            ..SchematicEditor::default()
+        };
+        editor
+            .wire_segments
+            .push(crate::layout::canvas::WireSegment::new(
+                Pos2::new(500.0, 0.0),
+                Pos2::new(700.0, 0.0),
+                "VCC",
+            ));
+        editor.screen_rect = Some(egui::Rect::from_min_size(
+            Pos2::new(320.0, 240.0),
+            Vec2::new(800.0, 600.0),
+        ));
+        editor.viewport.pan = Vec2::new(-900.0, 450.0);
+        editor.viewport.zoom = 2.5;
+
+        // A child-sheet owner must not borrow active-sheet copper named VCC.
+        let off_sheet = warning_violation("ERC_SINGLE_PIN_NET", Some("R2"), Some("VCC"), Some("1"));
+        assert_eq!(violation_canvas_position(&off_sheet, &editor), None);
+        assert!(violation_to_canvas_marker(&off_sheet, &editor).is_none());
+
+        // A stale pin name on a known owner is unlocatable, not a fallback dot.
+        let stale_pin = warning_violation("ERC_SINGLE_PIN_NET", Some("R1"), Some("VCC"), Some("9"));
+        assert_eq!(violation_canvas_position(&stale_pin, &editor), None);
+        assert!(violation_to_canvas_marker(&stale_pin, &editor).is_none());
+
+        // Locatable net-only findings still point at active-sheet geometry.
+        let net_only = warning_violation("ERC_UNUSED_NET", None, Some("VCC"), None);
+        assert_eq!(
+            violation_canvas_position(&net_only, &editor),
+            Some(Pos2::new(600.0, 0.0))
+        );
+
+        // No ids or net name: a panel-row-only warning gets no canvas marker.
+        let unlocatable = warning_violation("ERC_MULTI_GROUND_NET", None, None, None);
+        assert!(violation_to_canvas_marker(&unlocatable, &editor).is_none());
+        refresh_markers_from_violations(&mut editor, vec![unlocatable]);
+        assert!(
+            editor.erc_markers.is_empty(),
+            "unlocatable diagnostics must not invent a screen-derived world point"
+        );
+
+        // The same warning is still emitted through the live ERC report path.
+        use crate::models::{DocumentNetLabel, NetLabelKind, PinOrientation};
+        let mut doc = SchematicDocument::empty();
+        for (name, x) in [("GND", 80.0), ("AGND", 320.0)] {
+            doc.net_labels.push(DocumentNetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
+                id: uuid::Uuid::new_v4(),
+                sheet_id: crate::models::DEFAULT_SHEET_ID.into(),
+                position: crate::models::DocumentPoint { x, y: 80.0 },
+                name: name.into(),
+                kind: NetLabelKind::Local,
+                orientation: PinOrientation::Right,
+                anchor: None,
+            });
+        }
+        let mut listed = SchematicEditor::default();
+        super::super::document::load_document(&mut listed, doc).unwrap();
+        refresh_live_erc_markers(&mut listed);
+        assert!(collect_erc_violations(&listed)
+            .iter()
+            .any(|v| v.code == "ERC_MULTI_GROUND_NET"));
+        assert!(!listed
+            .erc_markers
+            .iter()
+            .any(|m| m.code == "ERC_MULTI_GROUND_NET"));
+    }
+
+    #[test]
+    fn real_dangling_wire_ends_still_mark_their_exact_terminals_581() {
+        use crate::models::{DocumentPoint, DocumentWireSegment};
+        let mut doc = SchematicDocument::empty();
+        doc.wire_segments.push(DocumentWireSegment {
+            id: uuid::Uuid::new_v4(),
+            sheet_id: crate::models::DEFAULT_SHEET_ID.into(),
+            start: DocumentPoint { x: 80.0, y: 160.0 },
+            end: DocumentPoint { x: 480.0, y: 160.0 },
+            net_name: None,
+            net_id: None,
+            start_pin: None,
+            end_pin: None,
+            start_hier: None,
+            end_hier: None,
+        });
+        let mut editor = SchematicEditor::default();
+        super::super::document::load_document(&mut editor, doc).unwrap();
+        editor.screen_rect = Some(egui::Rect::from_min_size(
+            Pos2::new(400.0, 260.0),
+            Vec2::new(900.0, 600.0),
+        ));
+        editor.viewport.pan = Vec2::new(-1700.0, 900.0);
+        editor.viewport.zoom = 3.0;
+        refresh_live_erc_markers(&mut editor);
+
+        let mut marked: Vec<Pos2> = editor
+            .erc_markers
+            .iter()
+            .filter(|marker| marker.code == ERC_FREE_WIRE_END)
+            .map(|marker| marker.position)
+            .collect();
+        marked.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        assert_eq!(
+            marked,
+            vec![Pos2::new(80.0, 160.0), Pos2::new(480.0, 160.0)]
+        );
+        let listed = free_wire_end_erc(&editor);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            collect_erc_violations(&editor)
+                .iter()
+                .filter(|v| v.code == ERC_FREE_WIRE_END)
+                .count(),
+            2
+        );
+        // The raw finding has no owner/net identity; only its explicit free
+        // endpoint locates it, so generic marker resolution must not guess.
+        assert!(violation_to_canvas_marker(&listed[0].0, &editor).is_none());
     }
 }

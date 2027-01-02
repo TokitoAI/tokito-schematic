@@ -503,6 +503,9 @@ fn legacy_fake_hierarchy() -> CoreDocument {
     root.labels.insert(
         LabelId::new(uuid(0xA001)),
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: LabelId::new(uuid(0xA001)),
             name: "sub/CLK".into(),
             kind: NetLabelKind::Hierarchical,
@@ -514,6 +517,9 @@ fn legacy_fake_hierarchy() -> CoreDocument {
     child.labels.insert(
         LabelId::new(uuid(0xA002)),
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: LabelId::new(uuid(0xA002)),
             name: "CLK".into(),
             kind: NetLabelKind::Hierarchical,

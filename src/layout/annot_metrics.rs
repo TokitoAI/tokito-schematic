@@ -41,6 +41,10 @@ pub const LOCAL_APEX: f32 = 10.0;
 pub const LOCAL_TEXT_LEAD: f32 = 6.0;
 pub const LOCAL_TEXT_BASELINE: f32 = 12.0;
 
+/// Clearance from the wire for an authored local label, in ems.
+/// KiCad's default 1.27 mm label baseline is about 0.35 mm from its anchor.
+pub const AUTHORED_LOCAL_CLEARANCE_EM: f32 = 0.275;
+
 /// Global-label flag: an arrowhead `GLOBAL_BACK` behind the anchor plus a
 /// `GLOBAL_STUB` tail, name `GLOBAL_TEXT_LEAD` forward of the anchor.
 pub const GLOBAL_BACK: f32 = 18.0;

@@ -362,13 +362,22 @@ impl<'a> Builder<'a> {
 
     fn attach_names(&mut self) {
         for (sheet_id, sheet) in &self.document.sheets {
-            for label in sheet.labels.values() {
-                let Some(component) =
+            let attached_labels: Vec<_> = sheet
+                .labels
+                .values()
+                .filter_map(|label| {
                     self.single_component_at(sheet_id, label.position, Some(label.id), None)
-                else {
-                    continue;
-                };
-                let (priority, source, scope) = match label.kind {
+                        .map(|component| (label, component))
+                })
+                .collect();
+            let global_names: BTreeSet<_> = attached_labels
+                .iter()
+                .filter(|(label, _)| label.kind == NetLabelKind::Global)
+                .map(|(label, _)| label.name.as_str())
+                .collect();
+            for (label, component) in attached_labels {
+                let kind = label.electrical_kind(global_names.contains(label.name.as_str()));
+                let (priority, source, scope) = match kind {
                     NetLabelKind::Local => (
                         1,
                         NameSource::Local,

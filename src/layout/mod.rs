@@ -5,6 +5,7 @@ pub mod copper;
 pub mod generated_wiring;
 pub mod label_placement;
 pub mod layout_cleanup;
+pub mod text_placement;
 
 /// Distance from a point to a line segment, in world units.
 ///

@@ -3,6 +3,7 @@
 pub mod connectivity;
 pub mod core_runtime;
 pub mod document;
+pub mod endpoint_attachment;
 pub mod geometry;
 mod history;
 pub mod hit_test;

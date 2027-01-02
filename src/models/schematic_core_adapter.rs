@@ -7,12 +7,12 @@ use crate::core;
 use uuid::Uuid;
 
 use super::{
-    DocumentBusEdge, DocumentBusEntry, DocumentBusPath, DocumentBusSegment, DocumentErcMarker,
-    DocumentHierAnchor, DocumentHierarchicalPort, DocumentJunction, DocumentNetLabel,
-    DocumentNoConnect, DocumentPin, DocumentPinAnchor, DocumentPoint, DocumentPowerSymbol,
-    DocumentRect, DocumentSheetPin, DocumentSheetSymbol, DocumentSymbol, DocumentTextItem,
-    DocumentWireSegment, ElectricalPinType, MirrorMode, NetLabelKind, PageSize, PinOrientation,
-    PortDirection, SchematicDocument, SchematicSheet, SheetPinSide,
+    DocumentArtwork, DocumentBusEdge, DocumentBusEntry, DocumentBusPath, DocumentBusSegment,
+    DocumentErcMarker, DocumentHierAnchor, DocumentHierarchicalPort, DocumentJunction,
+    DocumentNetLabel, DocumentNoConnect, DocumentPin, DocumentPinAnchor, DocumentPoint,
+    DocumentPowerSymbol, DocumentRect, DocumentSheetPin, DocumentSheetSymbol, DocumentSymbol,
+    DocumentTextItem, DocumentWireSegment, ElectricalPinType, MirrorMode, NetLabelKind, PageSize,
+    PinOrientation, PortDirection, SchematicDocument, SchematicSheet, SheetPinSide,
     SCHEMATIC_DOCUMENT_SCHEMA_VERSION,
 };
 
@@ -220,6 +220,7 @@ pub fn core_from_v2_with_limits(
             markers: BTreeMap::new(),
             sheet_symbols: BTreeMap::new(),
             hierarchical_ports: BTreeMap::new(),
+            artwork: BTreeMap::new(),
         };
         if document.sheets.insert(id.clone(), core_sheet).is_some() {
             return Err(CompatibilityError::DuplicateSheet(sheet.id.clone()));
@@ -516,6 +517,9 @@ pub fn core_from_v2_with_limits(
         let sheet = sheet_mut(&mut document, "net label", label.id, &label.sheet_id)?;
         let id = core::LabelId::new(label.id);
         let item = core::NetLabel {
+            kicad_global_scope: label.kicad_global_scope,
+            text_height_nm: label.text_height_nm,
+            shape: label.shape,
             id,
             name: label.name.clone(),
             kind: net_label_kind(label.kind),
@@ -619,6 +623,7 @@ pub fn core_from_v2_with_limits(
                 text.rotation,
                 &mut diagnostics,
             )?,
+            layout: text.layout,
         };
         insert_unique(
             &mut sheet.text_items,
@@ -627,6 +632,22 @@ pub fn core_from_v2_with_limits(
             "text item",
             text.id,
             &text.sheet_id,
+        )?;
+    }
+
+    for artwork in &source.artwork {
+        let sheet = sheet_mut(&mut document, "artwork", artwork.id, &artwork.sheet_id)?;
+        let id = core::ArtworkId::new(artwork.id);
+        insert_unique(
+            &mut sheet.artwork,
+            id,
+            core::SheetArtwork {
+                id,
+                shape: artwork.shape.clone(),
+            },
+            "artwork",
+            artwork.id,
+            &artwork.sheet_id,
         )?;
     }
 
@@ -924,6 +945,7 @@ fn check_v2_limits(
         .saturating_add(source.power_symbols.len())
         .saturating_add(source.no_connects.len())
         .saturating_add(source.text_items.len())
+        .saturating_add(source.artwork.len())
         .saturating_add(source.buses.len())
         .saturating_add(source.bus_paths.len())
         .saturating_add(source.bus_entries.len())
@@ -1000,6 +1022,7 @@ pub fn v2_from_core(source: &core::CoreDocument) -> Result<V2Export, Compatibili
         power_symbols: Vec::new(),
         no_connects: Vec::new(),
         text_items: Vec::new(),
+        artwork: Vec::new(),
         buses: Vec::new(),
         bus_paths: Vec::new(),
         bus_entries: Vec::new(),
@@ -1155,6 +1178,9 @@ pub fn v2_from_core(source: &core::CoreDocument) -> Result<V2Export, Compatibili
         document
             .net_labels
             .extend(sheet.labels.values().map(|label| DocumentNetLabel {
+                kicad_global_scope: label.kicad_global_scope,
+                text_height_nm: label.text_height_nm,
+                shape: label.shape,
                 id: label.id.0,
                 sheet_id: sheet_id.0.clone(),
                 name: label.name.clone(),
@@ -1187,6 +1213,14 @@ pub fn v2_from_core(source: &core::CoreDocument) -> Result<V2Export, Compatibili
                 text: item.text.clone(),
                 position: document_point(item.position),
                 rotation: f64::from(item.rotation.degrees()),
+                layout: item.layout,
+            }));
+        document
+            .artwork
+            .extend(sheet.artwork.values().map(|item| DocumentArtwork {
+                id: item.id.0,
+                sheet_id: sheet_id.0.clone(),
+                shape: item.shape.clone(),
             }));
         document
             .buses
@@ -2295,6 +2329,9 @@ mod tests {
             position: DocumentPoint { x: 280.0, y: 80.0 },
         });
         document.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "power".into(),
             name: "SENSE".into(),
@@ -2321,6 +2358,20 @@ mod tests {
             text: "sense".into(),
             position: DocumentPoint { x: 200.0, y: 40.0 },
             rotation: 270.0,
+            layout: None,
+        });
+        document.artwork.push(DocumentArtwork {
+            id: Uuid::new_v4(),
+            sheet_id: "power".into(),
+            shape: core::ArtworkShape::Polyline(core::ArtPolyline {
+                // Off the electrical grid, and kept there.
+                points: vec![
+                    core::ArtPoint::new(75_915_300, 1),
+                    core::ArtPoint::new(-3, 275_290_500),
+                ],
+                stroke: core::ArtStroke::default(),
+                fill: core::ArtFill::Outline,
+            }),
         });
         document.buses.push(DocumentBusSegment {
             id: Uuid::new_v4(),
@@ -2672,6 +2723,9 @@ mod tests {
         let mut doc = SchematicDocument::empty();
         doc.sheets = vec![sheet("root", "Root"), sheet("child", "Child")];
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "root".into(),
             name: "child/NET".into(),
@@ -2681,6 +2735,9 @@ mod tests {
             anchor: None,
         });
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "child".into(),
             name: "NET".into(),
@@ -2741,6 +2798,9 @@ mod tests {
         doc.sheets = vec![sheet("root", "Root"), sheet("sub", "Sub")];
         // Parent fake port "sub/CLK" with a wire ending exactly on it.
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "root".into(),
             name: "sub/CLK".into(),
@@ -2753,6 +2813,9 @@ mod tests {
             .push(wire("root", (200.0, 400.0), (400.0, 400.0)));
         // Child fake port "CLK" with a wire ending exactly on it.
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "sub".into(),
             name: "CLK".into(),
@@ -3034,6 +3097,9 @@ mod tests {
 
     fn test_label(sheet_id: &str, name: &str, at: (f64, f64)) -> DocumentNetLabel {
         DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: sheet_id.into(),
             name: name.into(),

@@ -123,6 +123,7 @@ impl CoreDocument {
                     .saturating_add(sheet.power_ports.len())
                     .saturating_add(sheet.no_connects.len())
                     .saturating_add(sheet.text_items.len())
+                    .saturating_add(sheet.artwork.len())
                     .saturating_add(sheet.buses.len())
                     .saturating_add(sheet.markers.len())
                     .saturating_add(sheet.sheet_symbols.len())
@@ -224,6 +225,13 @@ impl CoreDocument {
             }
             for text in sheet.text_items.values() {
                 add_bytes(&mut string_bytes, text.text.len(), limits.max_string_bytes)?;
+            }
+            for artwork in sheet.artwork.values() {
+                add_bytes(
+                    &mut string_bytes,
+                    artwork.shape.data_len(),
+                    limits.max_string_bytes,
+                )?;
             }
             for bus in sheet.buses.values() {
                 add_bytes(
@@ -416,6 +424,13 @@ impl CoreDocument {
                     .text_items
                     .values()
                     .map(|item| item.text.len())
+                    .sum::<usize>(),
+            );
+            bytes = bytes.saturating_add(
+                sheet
+                    .artwork
+                    .values()
+                    .map(crate::core::SheetArtwork::size_bytes)
                     .sum::<usize>(),
             );
             bytes = bytes.saturating_add(
