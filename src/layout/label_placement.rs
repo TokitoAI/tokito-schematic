@@ -673,7 +673,7 @@ pub fn place_labels(
 
         let request = &requests[idx];
         let rect_of = request.as_rect_fn();
-        let chosen = best_separated_candidate(
+        let preferred = best_separated_candidate(
             request,
             &rect_of,
             &std::mem::take(&mut candidates[idx]),
@@ -682,16 +682,13 @@ pub fn place_labels(
             &remaining,
             idx,
             separation,
-        )
-        // tokito#693: the preferred ladder had nothing electrically legal.
-        // Rather than drop the connection, reach further out — longer stubs
-        // and wider sideways steps — before giving up. This runs ONLY when
-        // the preferred ladder came back empty, so it can never re-rank a
-        // placement the solver would otherwise have made; the drawing it
-        // produces is uglier than the near ones, and a long lead line to a
-        // legible ground beats a pin silently off the net.
-        .or_else(|| {
-            best_separated_candidate(
+        );
+        // Search farther when the preferred ladder cannot seat the flag
+        // cleanly. Keep an electrically legal near seat if the far ladder
+        // cannot eliminate the visual conflicts.
+        let chosen = match preferred {
+            Some((_, _, false)) => preferred,
+            _ => best_separated_candidate(
                 request,
                 &rect_of,
                 &far_candidates_for(request),
@@ -701,7 +698,9 @@ pub fn place_labels(
                 idx,
                 separation,
             )
-        });
+            .filter(|&(_, _, forced)| !forced || preferred.is_none())
+            .or(preferred),
+        };
         let Some((anchor, rotation_deg, forced)) = chosen else {
             // Every candidate — near ladder and far — was refused by
             // `separated`. There is no honest anchor here, and seating the
@@ -985,12 +984,9 @@ fn candidates_for(request: &LabelRequest) -> Vec<(Pos2, f32)> {
 /// The last-resort ladder: everything [`candidates_for`] deliberately does not
 /// offer, because it is further away than a tidy schematic wants (tokito#693).
 ///
-/// [`place_labels`] reaches for this **only** when every preferred candidate
-/// was refused by [`TerminalSeparation`] — the case that used to end with the
-/// terminal dropped and its pin silently off the net. The trade it makes is
-/// explicit: a long lead line and a flag well away from its pin, in exchange
-/// for the connection existing at all. It never competes with the preferred
-/// ladder, so no placement that already had an answer can change.
+/// [`place_labels`] reaches for this when the preferred ladder cannot find
+/// a visually clear, electrically legal seat. A longer lead can clear a
+/// visual conflict or recover a connection that would otherwise be dropped.
 ///
 /// It is deliberately *not* simply "more of the same". A crowded terminal is
 /// usually walled in near the pin, so the two axes that matter are reach along
@@ -1278,17 +1274,14 @@ mod tests {
         );
     }
 
-    /// The fallback ladder must never outrank a preferred candidate: it only
-    /// runs when the preferred ladder came back with nothing at all. Otherwise
-    /// widening the search would quietly re-rank every existing placement.
     #[test]
-    fn the_fallback_ladder_never_preempts_a_preferred_candidate_693() {
-        let requests = vec![request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))];
-        // Only the very first standoff is legal, and it is the worst-ranked
-        // possible seat visually: a blocker covers it, so every candidate is
-        // "forced". The far ladder holds conflict-free seats — and must still
-        // not be reached, because the preferred ladder produced an answer.
-        let blocker = Rect::from_min_max(pos2(-GRID_PX, -GRID_PX), pos2(GRID_PX * 1.5, GRID_PX));
+    fn clear_fallback_preempts_a_forced_preferred_candidate() {
+        let requests = vec![LabelRequest {
+            shape: LabelShape::Power,
+            ..request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))
+        }];
+        // The blocker overlaps the first flag but clears its lead corridor.
+        let blocker = Rect::from_min_max(pos2(GRID_PX, 10.0), pos2(GRID_PX + 1.0, 15.0));
         let mut separation = Refuse::these(
             candidates_for(&requests[0])
                 .into_iter()
@@ -1297,9 +1290,9 @@ mod tests {
                 .collect(),
         );
         let placed = place_labels(&requests, &[LabelObstacle::fixed(blocker)], &mut separation);
-        let placed = placed[0].expect("the first standoff is legal");
-        assert_eq!(placed.anchor, pos2(GRID_PX, 0.0));
-        assert!(placed.forced, "the blocker makes this a forced seat");
+        let placed = placed[0].expect("the far ladder has a clear seat");
+        assert_ne!(placed.anchor, pos2(GRID_PX, 0.0));
+        assert!(!placed.forced);
     }
 
     /// A label must not park on a still-unplaced terminal's one grid of exit.
