@@ -293,3 +293,41 @@ fn regression_seed_15_undo_catch_up_nodes() {
         CatchUp(1),
     ]);
 }
+
+/// A marked requeue deletes nodes confirmed from an earlier move. The
+/// landing before the server answers must keep those nodes deleted.
+#[test]
+fn two_editors_converge_in_any_interleaving_after_a_requeued_delete() {
+    use Step::*;
+    run(&[
+        Delete(1, 5988293513454679674),
+        Delete(0, 10764840968874329168),
+        Save(1),
+        AddSheet(0),
+        Send(1),
+        AddSheet(0),
+        Value(0, 1551511175230149246),
+        Grab(1, 14052788248511619093),
+        Move(0, 6351979858230619448),
+        Save(0),
+        AddSheet(0),
+        Send(0),
+        CatchUp(0),
+        Grab(1, 1585998000642772647),
+        SaveMarked(0),
+        Delete(0, 15641281679952794220),
+        Grab(1, 9230462808025099769),
+        Send(0),
+        SaveMarked(1),
+        Send(0),
+        Send(0),
+        Send(0),
+        Grab(0, 15502581617646240093),
+        Grab(1, 17333703061994717364),
+        Move(1, 2675229354367715618),
+        CatchUp(0),
+        Send(0),
+        CatchUp(0),
+        SaveMarked(0),
+    ]);
+}
