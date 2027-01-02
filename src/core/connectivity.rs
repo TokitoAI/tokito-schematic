@@ -196,13 +196,15 @@ struct Builder<'a> {
     document: &'a CoreDocument,
     components: Vec<PhysicalComponent>,
     endpoint_components: BTreeMap<(SheetId, Point), BTreeSet<usize>>,
-    /// Component index that a wire anchors a given sheet pin / port into.
+    wire_segments: BTreeMap<SheetId, Vec<(Point, Point, usize)>>,
+    /// Component index carrying a sheet pin or port.
     sheet_pin_components: BTreeMap<(SheetSymbolId, SheetPinId), usize>,
     port_components: BTreeMap<HierarchicalPortId, usize>,
     /// Component index that a wire anchors a given bus ripper into (P5).
     bus_entry_components: BTreeMap<BusEntryId, usize>,
     /// Component pairs to unify because a sheet pin binds to a child port.
     hierarchy_unions: Vec<(usize, usize)>,
+    stacked_pin_unions: Vec<(usize, usize)>,
     diagnostics: Vec<ConnectivityDiagnostic>,
 }
 
@@ -212,10 +214,12 @@ impl<'a> Builder<'a> {
             document,
             components: Vec::new(),
             endpoint_components: BTreeMap::new(),
+            wire_segments: BTreeMap::new(),
             sheet_pin_components: BTreeMap::new(),
             port_components: BTreeMap::new(),
             bus_entry_components: BTreeMap::new(),
             hierarchy_unions: Vec::new(),
+            stacked_pin_unions: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -255,6 +259,7 @@ impl<'a> Builder<'a> {
 
             let mut edge_records = Vec::new();
             let mut edges_by_point = BTreeMap::<ConnectionPoint, Vec<usize>>::new();
+            let mut segments = Vec::new();
             for (path_id, path) in &sheet.wire_paths {
                 for (edge_id, edge) in &path.edges {
                     let start = ConnectionPoint::from(&edge.start.anchor);
@@ -278,6 +283,7 @@ impl<'a> Builder<'a> {
                         .entry(end.clone())
                         .or_default()
                         .push(record_index);
+                    segments.push((edge.start.position, edge.end.position));
                     edge_records.push((*path_id, *edge_id, start, end, path.logical_net));
                 }
             }
@@ -345,6 +351,13 @@ impl<'a> Builder<'a> {
                     .copied()
                     .collect();
                 for record_index in component_edges {
+                    if !sheet.hierarchical_ports.is_empty() || !sheet.sheet_symbols.is_empty() {
+                        let (start, end) = segments[record_index];
+                        self.wire_segments
+                            .entry(sheet_id.clone())
+                            .or_default()
+                            .push((start, end, component_index));
+                    }
                     let (path_id, edge_id, _, _, logical_net) = &edge_records[record_index];
                     component.paths.insert((sheet_id.clone(), *path_id));
                     component.edges.insert((sheet_id.clone(), *edge_id));
@@ -464,7 +477,14 @@ impl<'a> Builder<'a> {
         // Every port that carries copper names its child net.
         for (sheet_id, sheet) in &self.document.sheets {
             for (port_id, port) in &sheet.hierarchical_ports {
-                if let Some(&component) = self.port_components.get(port_id) {
+                let component = self
+                    .port_components
+                    .get(port_id)
+                    .copied()
+                    .or_else(|| self.hierarchy_component_at(sheet_id, port.position));
+                if let Some(component) = component {
+                    self.port_components.insert(*port_id, component);
+                    self.components[component].ports.insert(*port_id);
                     self.components[component].names.push(NameCandidate {
                         priority: 2,
                         source: NameSource::Hierarchical,
@@ -478,11 +498,11 @@ impl<'a> Builder<'a> {
         // Group sheet-symbol instances by the child sheet they reference, and
         // index the first instance per SheetSymbolId in sheet order (matching
         // `CoreDocument::sheet_symbol` in O(1) instead of scanning per child).
-        let mut first_by_id: HashMap<SheetSymbolId, &'a SheetSymbol> = HashMap::new();
+        let mut first_by_id: HashMap<SheetSymbolId, (&SheetId, &'a SheetSymbol)> = HashMap::new();
         let mut instances_by_child: BTreeMap<SheetId, Vec<SheetSymbolId>> = BTreeMap::new();
-        for sheet in self.document.sheets.values() {
+        for (sheet_id, sheet) in &self.document.sheets {
             for (id, instance) in &sheet.sheet_symbols {
-                first_by_id.entry(*id).or_insert(instance);
+                first_by_id.entry(*id).or_insert((sheet_id, instance));
                 instances_by_child
                     .entry(instance.child.clone())
                     .or_default()
@@ -504,7 +524,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let instance_id = instances[0];
-            let Some(&instance) = first_by_id.get(&instance_id) else {
+            let Some(&(parent, instance)) = first_by_id.get(&instance_id) else {
                 continue;
             };
             // Child ports indexed by name (validation forbids duplicates).
@@ -521,10 +541,22 @@ impl<'a> Builder<'a> {
                 pin_names.insert(pin.name.as_str());
                 match port_by_name.get(pin.name.as_str()) {
                     Some(port_id) => {
-                        if let (Some(&sheet_pin_component), Some(&port_component)) = (
-                            self.sheet_pin_components.get(&(instance_id, *pin_id)),
-                            self.port_components.get(port_id),
-                        ) {
+                        let sheet_pin_component = self
+                            .sheet_pin_components
+                            .get(&(instance_id, *pin_id))
+                            .copied()
+                            .or_else(|| {
+                                let position = instance.absolute_pin_position(*pin_id)?;
+                                self.hierarchy_component_at(parent, position)
+                            });
+                        if let Some(component) = sheet_pin_component {
+                            self.components[component]
+                                .sheet_pins
+                                .insert((instance_id, *pin_id));
+                        }
+                        if let (Some(sheet_pin_component), Some(&port_component)) =
+                            (sheet_pin_component, self.port_components.get(port_id))
+                        {
                             self.hierarchy_unions
                                 .push((sheet_pin_component, port_component));
                         }
@@ -654,6 +686,65 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn hierarchy_component_at(&self, sheet: &SheetId, position: Point) -> Option<usize> {
+        let mut candidates = self
+            .endpoint_components
+            .get(&(sheet.clone(), position))
+            .cloned()
+            .unwrap_or_default();
+        for &(start, end, component) in self.wire_segments.get(sheet).into_iter().flatten() {
+            if position.is_on_orthogonal_segment(start, end) {
+                candidates.insert(component);
+            }
+            if candidates.len() > 1 {
+                return None;
+            }
+        }
+        candidates
+            .first()
+            .copied()
+            .filter(|_| candidates.len() == 1)
+    }
+
+    fn stacked_pin_component(
+        &mut self,
+        sheet: &SheetId,
+        position: Point,
+        candidates: &BTreeSet<usize>,
+    ) -> Option<usize> {
+        let mut stack = None;
+        for index in candidates {
+            let mut has_member = false;
+            for identity in &self.components[*index].pins {
+                let symbol = self
+                    .document
+                    .sheets
+                    .get(sheet)?
+                    .symbols
+                    .get(&identity.symbol)?;
+                if symbol.absolute_pin_position(&identity.key) != Some(position) {
+                    continue;
+                }
+                let name = symbol.pins.get(&identity.key)?.name.as_str();
+                if name.is_empty() || name == "~" {
+                    return None;
+                }
+                let member = (identity.symbol, name);
+                if *stack.get_or_insert(member) != member {
+                    return None;
+                }
+                has_member = true;
+            }
+            if !has_member {
+                return None;
+            }
+        }
+        let first = *candidates.first()?;
+        self.stacked_pin_unions
+            .extend(candidates.iter().skip(1).map(|other| (first, *other)));
+        Some(first)
+    }
+
     fn single_component_at(
         &mut self,
         sheet: &SheetId,
@@ -661,13 +752,15 @@ impl<'a> Builder<'a> {
         label: Option<LabelId>,
         port: Option<PowerPortId>,
     ) -> Option<usize> {
-        let lookup = self
-            .endpoint_components
-            .get(&(sheet.clone(), position))
-            .map(|components| (components.len(), components.first().copied()));
+        let candidates = self.endpoint_components.get(&(sheet.clone(), position))?;
+        if candidates.len() == 1 {
+            return candidates.first().copied();
+        }
+        let candidates = candidates.clone();
+        let lookup = self.stacked_pin_component(sheet, position, &candidates);
         match lookup {
-            Some((1, first)) => first,
-            Some((len, _)) if len > 1 => {
+            Some(index) => Some(index),
+            None => {
                 if let Some(label) = label {
                     self.diagnostics
                         .push(ConnectivityDiagnostic::AmbiguousLabelAttachment {
@@ -686,7 +779,6 @@ impl<'a> Builder<'a> {
                 }
                 None
             }
-            _ => None,
         }
     }
 
@@ -701,7 +793,7 @@ impl<'a> Builder<'a> {
             }
         }
         // Cross-sheet hierarchy binding: sheet pin ↔ same-named child port.
-        for (left, right) in &self.hierarchy_unions {
+        for (left, right) in self.hierarchy_unions.iter().chain(&self.stacked_pin_unions) {
             sets.union(*left, *right);
         }
 

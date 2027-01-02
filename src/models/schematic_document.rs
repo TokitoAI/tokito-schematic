@@ -939,21 +939,50 @@ impl SchematicDocument {
             }))
             .collect();
         // Reserve every explicit name first: a later net may already own an N$k.
-        let reserved: HashSet<String> = net_set
+        let mut reserved: HashSet<String> = net_set
             .iter()
             .map(String::as_str)
             .chain(snapshot.nets.values().filter_map(|net| net.name.as_deref()))
             .map(|name| name.trim().to_ascii_uppercase())
             .collect();
-        let mut unnamed_idx = 1usize;
+        // Each resolved group needs its own storage name. Give the bare name
+        // to a global or power net first, with stable net ID order as the tie-breaker.
+        let mut bare_names = BTreeMap::new();
         for net in snapshot.nets.values() {
-            let net_name = net.name.clone().unwrap_or_else(|| loop {
-                let name = format!("N${unnamed_idx}");
-                unnamed_idx += 1;
-                if !reserved.contains(&name) {
-                    break name;
+            if let Some(name) = normalized_net_name(net.name.as_deref()) {
+                let is_local = !matches!(
+                    net.name_source,
+                    Some(core::NameSource::Global | core::NameSource::Power)
+                );
+                let candidate = (is_local, net.id);
+                let owner = bare_names.entry(name).or_insert(candidate);
+                *owner = (*owner).min(candidate);
+            }
+        }
+
+        let mut unnamed_idx = 1usize;
+        let mut suffixes = BTreeMap::new();
+        for net in snapshot.nets.values() {
+            let net_name = match normalized_net_name(net.name.as_deref()) {
+                Some(name) if bare_names[&name].1 == net.id => name,
+                Some(name) => {
+                    let suffix = suffixes.entry(name.clone()).or_insert(2usize);
+                    loop {
+                        let key = format!("{name}~{suffix}");
+                        *suffix += 1;
+                        if reserved.insert(key.to_ascii_uppercase()) {
+                            break key;
+                        }
+                    }
                 }
-            });
+                None => loop {
+                    let name = format!("N${unnamed_idx}");
+                    unnamed_idx += 1;
+                    if reserved.insert(name.clone()) {
+                        break name;
+                    }
+                },
+            };
             net_set.insert(net_name.clone());
             for identity in &net.pins {
                 if excluded_pins.contains(identity) {
@@ -1593,8 +1622,7 @@ mod tests {
             .any(|p| { p.instance_ref == "C1" && p.pin_name == "1" && p.net_name == "MID_NET" }));
     }
 
-    #[test]
-    fn global_net_labels_connect_across_sheets() {
+    fn two_sheet_gnd_document() -> SchematicDocument {
         let mut doc = SchematicDocument::empty();
         doc.sheets.push(SchematicSheet {
             id: "S2".into(),
@@ -1662,6 +1690,12 @@ mod tests {
             anchor: None,
         });
 
+        doc
+    }
+
+    #[test]
+    fn global_net_labels_connect_across_sheets() {
+        let doc = two_sheet_gnd_document();
         let (replace, _) = doc.to_replace_schematic();
         let gnd_pins: Vec<_> = replace
             .pins
@@ -1676,6 +1710,41 @@ mod tests {
             gnd_pins.iter().any(|p| p.instance_ref == "R2"),
             "R2 on sheet 2 should share global GND"
         );
+    }
+
+    #[test]
+    fn repeated_display_names_keep_distinct_storage_nets() {
+        let mut doc = two_sheet_gnd_document();
+        doc.net_labels[1].kind = NetLabelKind::Local;
+        let mut explicit = doc.net_labels[1].clone();
+        explicit.id = Uuid::new_v4();
+        explicit.name = "GND~2".into();
+        explicit.position = doc.symbols[1].absolute_pin_position(&doc.symbols[1].pins[1]);
+        doc.net_labels.push(explicit);
+
+        let projected_keys = |doc: &SchematicDocument| {
+            doc.to_replace_schematic()
+                .0
+                .pins
+                .into_iter()
+                .map(|pin| ((pin.instance_ref, pin.pin_name), pin.net_name))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let keys = projected_keys(&doc);
+        assert_eq!(keys[&("R1".into(), "1".into())], "GND");
+        assert_eq!(keys[&("R2".into(), "1".into())], "GND~3");
+        assert_eq!(keys[&("R2".into(), "2".into())], "GND~2");
+        assert_eq!(doc.net_labels[1].name, "GND");
+
+        doc.net_labels[0].kind = NetLabelKind::Local;
+        let keys = projected_keys(&doc);
+        assert_ne!(
+            keys[&("R1".into(), "1".into())],
+            keys[&("R2".into(), "1".into())]
+        );
+        doc.symbols.reverse();
+        doc.net_labels.reverse();
+        assert_eq!(projected_keys(&doc), keys);
     }
 
     #[test]
