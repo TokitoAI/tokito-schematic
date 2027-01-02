@@ -6915,9 +6915,19 @@ impl<'a> TerminalSeparator<'a> {
 
 impl lp::TerminalSeparation for TerminalSeparator<'_> {
     fn is_separated(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) -> bool {
+        self.candidate_crossings(idx, anchor, rotation_deg)
+            .is_some()
+    }
+
+    fn candidate_crossings(
+        &mut self,
+        idx: usize,
+        anchor: Pos2,
+        rotation_deg: f32,
+    ) -> Option<usize> {
         let direct = anchor.distance(self.terminals[idx].origin) <= 0.5;
         if !direct && self.departure_is_blocked(idx) {
-            return false;
+            return None;
         }
         let segments = if direct {
             Vec::new()
@@ -6926,13 +6936,13 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         };
         let terminal = &self.terminals[idx];
         if segments.is_empty() && !direct {
-            return false;
+            return None;
         }
         if self
             .planner()
             .touches_foreign_copper(&segments, terminal.net_id, &terminal.own_pins)
         {
-            return false;
+            return None;
         }
         // The flag itself must also clear other nets' copper. The solver's
         // obstacle set carries those wires too, but as a *soft* conflict a
@@ -6945,7 +6955,7 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
                     .iter()
                     .any(|seg| flag.intersects(lp::wire_world_rect(seg)))
         }) {
-            return false;
+            return None;
         }
         let flag = lp::terminal_world_rect(
             &terminal.net,
@@ -6953,11 +6963,21 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
             anchor,
             rotation_deg,
         );
-        let separated = !self
-            .wire_segments
-            .iter()
-            .any(|seg| seg.net_id != terminal.net_id && flag.intersects(lp::wire_world_rect(seg)));
-        separated
+        let mut crossings = 0;
+        for existing in &self.wire_segments {
+            if existing.net_id == terminal.net_id {
+                continue;
+            }
+            if flag.intersects(lp::wire_world_rect(existing)) {
+                return None;
+            }
+            let copper = Rect::from_two_pos(existing.start, existing.end);
+            crossings += segments
+                .iter()
+                .filter(|seg| copper.intersects(Rect::from_two_pos(seg.start, seg.end)))
+                .count();
+        }
+        Some(crossings)
     }
 
     fn accept(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) {

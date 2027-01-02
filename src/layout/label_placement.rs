@@ -551,6 +551,16 @@ pub trait TerminalSeparation {
     /// question, with no effect on what [`Self::accept`] later records.
     fn is_separated(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) -> bool;
 
+    /// Count foreign copper crossings for a legal seat, or reject the seat.
+    fn candidate_crossings(
+        &mut self,
+        idx: usize,
+        anchor: Pos2,
+        rotation_deg: f32,
+    ) -> Option<usize> {
+        self.is_separated(idx, anchor, rotation_deg).then_some(0)
+    }
+
     /// `requests[idx]` has been seated at `anchor`. Every later
     /// [`Self::is_separated`] must treat whatever this label brings with it —
     /// in the app, its lead line — as part of the sheet.
@@ -593,11 +603,9 @@ pub trait TerminalSeparation {
 /// electrical separation then has to argue with, and nothing moves a label
 /// after this function returns.
 ///
-/// [`TerminalSeparation::is_separated`] is called lazily — only for a
-/// candidate that would actually improve on the best found so far, and not at
-/// all once a conflict-free one is accepted — because in the app it routes a
-/// stub through A\*. That short-circuit cannot change the answer: the result
-/// is still the earliest-ranked separated candidate with the fewest conflicts.
+/// [`TerminalSeparation::candidate_crossings`] is evaluated in order of flag
+/// and estimated lead conflicts. Once a legal candidate has no crossings, or
+/// the remaining candidates would add flag overlaps, the search stops.
 pub fn place_labels(
     requests: &[LabelRequest],
     obstacles: &[LabelObstacle],
@@ -700,7 +708,7 @@ pub fn place_labels(
         // cleanly. Keep the near seat when the far ladder cannot improve its
         // visual score.
         let chosen = match preferred {
-            Some((_, _, (0, 0))) => preferred,
+            Some((_, _, (0, 0, 0))) => preferred,
             _ => best_separated_candidate(
                 request,
                 &rect_of,
@@ -747,7 +755,7 @@ pub fn place_labels(
         placed[idx] = Some(LabelPlacement {
             anchor,
             rotation_deg,
-            forced: score != (0, 0),
+            forced: score.0 != 0 || score.2 != 0,
         });
 
         // What just changed: the rects this label now occupies, plus the exit
@@ -779,8 +787,9 @@ pub fn place_labels(
 /// The earliest-ranked [`TerminalSeparation`]-legal candidate with the fewest
 /// visual conflicts, or `None` when the veto refused every one of them.
 ///
-/// Rank actual flag overlaps before conflicts with the estimated lead corridor.
-/// The corridor can overlap the departure symbol even for a legal route.
+/// Rank flag overlaps, foreign copper crossings, and estimated lead conflicts
+/// in that order. The estimated corridor can overlap the departure symbol
+/// even for a legal route.
 #[allow(clippy::too_many_arguments)]
 fn best_separated_candidate(
     request: &LabelRequest,
@@ -791,9 +800,9 @@ fn best_separated_candidate(
     remaining: &BTreeSet<(String, usize)>,
     idx: usize,
     separation: &mut dyn TerminalSeparation,
-) -> Option<(Pos2, f32, (usize, usize))> {
-    // Score the geometry first so the router only checks candidates in
-    // preference order, stopping at the first electrically legal seat.
+) -> Option<(Pos2, f32, (usize, usize, usize))> {
+    // Rank flag overlaps first, then actual copper crossings, then estimated
+    // lead conflicts. Within each flag tier a crossing-free seat is final.
     let mut ranked: Vec<_> = candidates
         .iter()
         .copied()
@@ -811,12 +820,23 @@ fn best_separated_candidate(
         })
         .collect();
     ranked.sort_by_key(|(conflicts, rank, _, _)| (*conflicts, *rank));
-    for (conflicts, _, anchor, rotation) in ranked {
-        if separation.is_separated(idx, anchor, rotation) {
-            return Some((anchor, rotation, conflicts));
+    let mut best: Option<(Pos2, f32, (usize, usize, usize))> = None;
+    for ((flag, lead), _, anchor, rotation) in ranked {
+        if best.is_some_and(|(_, _, score)| flag > score.0) {
+            break;
+        }
+        let Some(crossings) = separation.candidate_crossings(idx, anchor, rotation) else {
+            continue;
+        };
+        let score = (flag, crossings, lead);
+        if best.is_none_or(|(_, _, previous)| score < previous) {
+            best = Some((anchor, rotation, score));
+        }
+        if crossings == 0 {
+            break;
         }
     }
-    None
+    best
 }
 
 impl LabelRequest {
