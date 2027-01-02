@@ -729,147 +729,163 @@ fn router_bend_modes_choose_stable_first_axis() {
 
 #[test]
 fn label_and_power_attach_to_wired_stacked_pins() {
-    for power in [false, true] {
-        let (mut document, sheet_id) = document_with_sheet();
-        let sheet = document.sheets.get_mut(&sheet_id).unwrap();
-        let mut symbol = simple_symbol(301, Point::ORIGIN);
-        let visible = PinKey::new("1");
-        symbol.pins.get_mut(&visible).unwrap().name = "GND".into();
-        for number in ["8", "EP"] {
-            let key = PinKey::new(number);
-            let mut pin = symbol.pins[&visible].clone();
-            pin.key = key.clone();
-            pin.number = Some(number.into());
-            pin.visible = false;
-            symbol.pins.insert(key.clone(), pin);
-            symbol.pin_order.push(key);
-        }
-        let far = node(302, NodeKind::Free, Point::new(100, 0));
-        let wire = path(
-            303,
-            None,
-            vec![(
-                304,
-                WireEndpoint {
-                    position: Point::ORIGIN,
-                    anchor: Anchor::Pin(PinAnchor {
-                        symbol_id: symbol.id,
-                        pin: visible,
-                        legacy: None,
-                    }),
-                },
-                endpoint(&far),
-            )],
-        );
-        sheet.nodes.insert(far.id, far);
-        sheet.wire_paths.insert(wire.id, wire);
-        sheet.symbols.insert(symbol.id, symbol);
-        if power {
-            let id = PowerPortId::new(uuid(305));
-            sheet.power_ports.insert(
-                id,
-                PowerPort {
-                    id,
-                    name: "GND".into(),
-                    position: Point::ORIGIN,
-                },
+    for (primary, alias) in [("GND", "GND"), ("GND", " gNd "), ("~", "~")] {
+        for power in [false, true] {
+            let (mut document, sheet_id) = document_with_sheet();
+            let sheet = document.sheets.get_mut(&sheet_id).unwrap();
+            let mut symbol = simple_symbol(301, Point::ORIGIN);
+            let visible = PinKey::new("1");
+            symbol.pins.get_mut(&visible).unwrap().name = primary.into();
+            for number in ["8", "EP"] {
+                let key = PinKey::new(number);
+                let mut pin = symbol.pins[&visible].clone();
+                pin.name = alias.into();
+                pin.key = key.clone();
+                pin.number = Some(number.into());
+                pin.visible = false;
+                symbol.pins.insert(key.clone(), pin);
+                symbol.pin_order.push(key);
+            }
+            let far = node(302, NodeKind::Free, Point::new(100, 0));
+            let wire = path(
+                303,
+                None,
+                vec![(
+                    304,
+                    WireEndpoint {
+                        position: Point::ORIGIN,
+                        anchor: Anchor::Pin(PinAnchor {
+                            symbol_id: symbol.id,
+                            pin: visible,
+                            legacy: None,
+                        }),
+                    },
+                    endpoint(&far),
+                )],
             );
-        } else {
-            let id = LabelId::new(uuid(305));
-            sheet.labels.insert(
-                id,
-                NetLabel {
+            sheet.nodes.insert(far.id, far);
+            sheet.wire_paths.insert(wire.id, wire);
+            sheet.symbols.insert(symbol.id, symbol);
+            if power {
+                let id = PowerPortId::new(uuid(305));
+                sheet.power_ports.insert(
                     id,
-                    name: "GND".into(),
-                    position: Point::ORIGIN,
-                    orientation: Orientation::Right,
-                    kind: NetLabelKind::Local,
-                    kicad_global_scope: false,
-                    text_height_nm: None,
-                    shape: None,
-                },
-            );
+                    PowerPort {
+                        id,
+                        name: "GND".into(),
+                        position: Point::ORIGIN,
+                    },
+                );
+            } else {
+                let id = LabelId::new(uuid(305));
+                sheet.labels.insert(
+                    id,
+                    NetLabel {
+                        id,
+                        name: "GND".into(),
+                        position: Point::ORIGIN,
+                        orientation: Orientation::Right,
+                        kind: NetLabelKind::Local,
+                        kicad_global_scope: false,
+                        text_height_nm: None,
+                        shape: None,
+                    },
+                );
+            }
+            let snapshot = ConnectivitySnapshot::build(&document);
+            let net = snapshot
+                .nets
+                .values()
+                .find(|net| net.name.as_deref() == Some("GND"))
+                .unwrap();
+            assert_eq!(net.pins.len(), 3);
+            assert_eq!(net.edges.len(), 1);
         }
-        let snapshot = ConnectivitySnapshot::build(&document);
-        let net = snapshot
-            .nets
-            .values()
-            .find(|net| net.name.as_deref() == Some("GND"))
-            .unwrap();
-        assert_eq!(net.pins.len(), 3);
-        assert_eq!(net.edges.len(), 1);
     }
 }
 
 #[test]
 fn hierarchy_binds_direct_symbol_pins_with_and_without_wires() {
-    let (mut document, parent_id) = document_with_sheet();
-    let child_id = SheetId::new("child");
-    let mut child = Sheet::empty(child_id.clone(), "Child", "/child");
-    let port = HierarchicalPortId::new(uuid(310));
-    child.hierarchical_ports.insert(
-        port,
-        HierarchicalPort {
-            id: port,
-            name: "SIG".into(),
-            direction: PortDirection::Input,
-            position: Point::ORIGIN,
-            orientation: Orientation::Left,
-        },
-    );
-    let parent_symbol = simple_symbol(311, Point::ORIGIN);
-    let child_symbol = simple_symbol(312, Point::ORIGIN);
-    let parent_symbol_id = parent_symbol.id;
-    let child_symbol_id = child_symbol.id;
-    child.symbols.insert(child_symbol_id, child_symbol);
-    document.sheets.insert(child_id.clone(), child);
-    document.sheet_order.push(child_id.clone());
-
-    let parent = document.sheets.get_mut(&parent_id).unwrap();
-    parent.symbols.insert(parent_symbol_id, parent_symbol);
-    let instance = SheetSymbolId::new(uuid(313));
-    let pin = SheetPinId::new(uuid(314));
-    parent.sheet_symbols.insert(
-        instance,
-        SheetSymbol {
-            id: instance,
-            child: child_id,
-            position: Point::ORIGIN,
-            body: Rect::new(Point::ORIGIN, Point::new(40, 40)),
-            pins: BTreeMap::from([(
-                pin,
-                SheetPin {
-                    id: pin,
-                    name: "SIG".into(),
-                    direction: PortDirection::Input,
-                    side: SheetPinSide::Left,
-                    offset: Point::ORIGIN,
-                },
-            )]),
-            pin_order: vec![pin],
-        },
-    );
-
-    for with_wire in [false, true] {
-        if with_wire {
-            let parent = document.sheets.get_mut(&parent_id).unwrap();
-            let far = node(315, NodeKind::Free, Point::new(-100, 0));
-            let start = WireEndpoint {
+    for stacked in [false, true] {
+        let (mut document, parent_id) = document_with_sheet();
+        let child_id = SheetId::new("child");
+        let mut child = Sheet::empty(child_id.clone(), "Child", "/child");
+        let port = HierarchicalPortId::new(uuid(310));
+        child.hierarchical_ports.insert(
+            port,
+            HierarchicalPort {
+                id: port,
+                name: "SIG".into(),
+                direction: PortDirection::Input,
                 position: Point::ORIGIN,
-                anchor: Anchor::Pin(PinAnchor {
-                    symbol_id: parent_symbol_id,
-                    pin: PinKey::new("1"),
-                    legacy: None,
-                }),
-            };
-            let wire = path(316, None, vec![(317, start, endpoint(&far))]);
-            parent.nodes.insert(far.id, far);
-            parent.wire_paths.insert(wire.id, wire);
+                orientation: Orientation::Left,
+            },
+        );
+        let mut parent_symbol = simple_symbol(311, Point::ORIGIN);
+        let mut child_symbol = simple_symbol(312, Point::ORIGIN);
+        if stacked {
+            for symbol in [&mut parent_symbol, &mut child_symbol] {
+                let primary = symbol.pins.get_mut(&PinKey::new("1")).unwrap();
+                primary.name = "SIG".into();
+                let mut copy = primary.clone();
+                copy.key = PinKey::new("2");
+                copy.number = Some("2".into());
+                symbol.pin_order.push(copy.key.clone());
+                symbol.pins.insert(copy.key.clone(), copy);
+            }
         }
-        let snapshot = ConnectivitySnapshot::build(&document);
-        let net = snapshot.port_nets[&port];
-        assert_eq!(snapshot.sheet_pin_nets[&(instance, pin)], net);
-        assert_eq!(snapshot.nets[&net].pins.len(), 2);
-        assert_eq!(snapshot.nets[&net].edges.len(), usize::from(with_wire));
+        let parent_symbol_id = parent_symbol.id;
+        let child_symbol_id = child_symbol.id;
+        child.symbols.insert(child_symbol_id, child_symbol);
+        document.sheets.insert(child_id.clone(), child);
+        document.sheet_order.push(child_id.clone());
+
+        let parent = document.sheets.get_mut(&parent_id).unwrap();
+        parent.symbols.insert(parent_symbol_id, parent_symbol);
+        let instance = SheetSymbolId::new(uuid(313));
+        let pin = SheetPinId::new(uuid(314));
+        parent.sheet_symbols.insert(
+            instance,
+            SheetSymbol {
+                id: instance,
+                child: child_id,
+                position: Point::ORIGIN,
+                body: Rect::new(Point::ORIGIN, Point::new(40, 40)),
+                pins: BTreeMap::from([(
+                    pin,
+                    SheetPin {
+                        id: pin,
+                        name: "SIG".into(),
+                        direction: PortDirection::Input,
+                        side: SheetPinSide::Left,
+                        offset: Point::ORIGIN,
+                    },
+                )]),
+                pin_order: vec![pin],
+            },
+        );
+
+        for with_wire in [false, true] {
+            if with_wire {
+                let parent = document.sheets.get_mut(&parent_id).unwrap();
+                let far = node(315, NodeKind::Free, Point::new(-100, 0));
+                let start = WireEndpoint {
+                    position: Point::ORIGIN,
+                    anchor: Anchor::Pin(PinAnchor {
+                        symbol_id: parent_symbol_id,
+                        pin: PinKey::new("1"),
+                        legacy: None,
+                    }),
+                };
+                let wire = path(316, None, vec![(317, start, endpoint(&far))]);
+                parent.nodes.insert(far.id, far);
+                parent.wire_paths.insert(wire.id, wire);
+            }
+            let snapshot = ConnectivitySnapshot::build(&document);
+            let net = snapshot.port_nets[&port];
+            assert_eq!(snapshot.sheet_pin_nets[&(instance, pin)], net);
+            assert_eq!(snapshot.nets[&net].pins.len(), if stacked { 4 } else { 2 });
+            assert_eq!(snapshot.nets[&net].edges.len(), usize::from(with_wire));
+        }
     }
 }

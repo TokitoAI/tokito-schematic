@@ -703,7 +703,7 @@ fn editor_erc_nets(
             meta: s
                 .symbol_id
                 .as_ref()
-                .map(|id| serde_json::json!({ "symbol_id": id, "value": s.value, "footprint_ref": s.footprint_ref })),
+                .map(|id| serde_json::json!({ "symbol_id": id, "value": s.value, "footprint_ref": s.footprint_ref, "fields": s.fields })),
         })
         .collect();
 

@@ -23,13 +23,19 @@ impl std::error::Error for ValidationError {}
 
 type ValidationResult<T> = Result<T, ValidationError>;
 
+/// Internal field set by the KiCad importer after resolving the symbol body.
+pub const IMPORTED_POWER_FLAG_FIELD: &str = "tokito_imported_power_flag";
+
 /// Identifies KiCad's virtual power flag without excluding physical parts.
 pub fn is_virtual_power_flag_identity(
     symbol_id: Option<&str>,
     has_part: bool,
     has_footprint: bool,
+    imported_marker: Option<&str>,
 ) -> bool {
-    symbol_id == Some("power:PWR_FLAG") && !has_part && !has_footprint
+    (symbol_id == Some("power:PWR_FLAG") || imported_marker == Some("true"))
+        && !has_part
+        && !has_footprint
 }
 
 /// World-unit grid (matches `SchematicSheet::default_root().grid` and the
@@ -1322,6 +1328,11 @@ pub fn erc_light_on_nets(
                 .as_ref()
                 .and_then(|meta| meta.get("footprint_ref"))
                 .is_some_and(|value| !value.is_null()),
+            inst.meta
+                .as_ref()
+                .and_then(|meta| meta.get("fields"))
+                .and_then(|fields| fields.get(IMPORTED_POWER_FLAG_FIELD))
+                .and_then(serde_json::Value::as_str),
         );
         if inst.part_id.is_none() && !virtual_driver {
             out.push(ErcViolation {

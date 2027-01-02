@@ -686,7 +686,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn hierarchy_component_at(&self, sheet: &SheetId, position: Point) -> Option<usize> {
+    fn hierarchy_component_at(&mut self, sheet: &SheetId, position: Point) -> Option<usize> {
         let mut candidates = self
             .endpoint_components
             .get(&(sheet.clone(), position))
@@ -696,14 +696,12 @@ impl<'a> Builder<'a> {
             if position.is_on_orthogonal_segment(start, end) {
                 candidates.insert(component);
             }
-            if candidates.len() > 1 {
-                return None;
-            }
         }
-        candidates
-            .first()
-            .copied()
-            .filter(|_| candidates.len() == 1)
+        match candidates.len() {
+            0 => None,
+            1 => candidates.first().copied(),
+            _ => self.stacked_pin_component(sheet, position, &candidates),
+        }
     }
 
     fn stacked_pin_component(
@@ -712,7 +710,17 @@ impl<'a> Builder<'a> {
         position: Point,
         candidates: &BTreeSet<usize>,
     ) -> Option<usize> {
-        let mut stack = None;
+        // A label can identify unwired copies of a pin, but must never
+        // bridge two independently routed components.
+        if candidates
+            .iter()
+            .filter(|&&id| !self.components[id].edges.is_empty())
+            .nth(1)
+            .is_some()
+        {
+            return None;
+        }
+        let mut stack: Option<(SymbolId, &str)> = None;
         for index in candidates {
             let mut has_member = false;
             for identity in &self.components[*index].pins {
@@ -725,12 +733,12 @@ impl<'a> Builder<'a> {
                 if symbol.absolute_pin_position(&identity.key) != Some(position) {
                     continue;
                 }
-                let name = symbol.pins.get(&identity.key)?.name.as_str();
-                if name.is_empty() || name == "~" {
+                let name = symbol.pins.get(&identity.key)?.name.trim();
+                if name.is_empty() {
                     return None;
                 }
-                let member = (identity.symbol, name);
-                if *stack.get_or_insert(member) != member {
+                let (owner, first) = stack.get_or_insert((identity.symbol, name));
+                if *owner != identity.symbol || !first.eq_ignore_ascii_case(name) {
                     return None;
                 }
                 has_member = true;
