@@ -386,7 +386,7 @@ impl EditorCore {
             );
         }
         if let Some(replica) = self.replica.as_deref_mut() {
-            replica.requeued();
+            replica.requeued(&ops);
         }
         self.discard_captured();
         ops

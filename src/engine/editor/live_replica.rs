@@ -608,8 +608,14 @@ impl LiveReplica {
 
     /// The requeue queued the difference: every local write so far is in
     /// the outbox now.
-    pub(crate) fn requeued(&mut self) {
+    pub(crate) fn requeued(&mut self, ops: &[SchematicOp]) {
         self.generation += 1;
+        // The diff can include writes without a local mark, such as deletes
+        // of nodes from an earlier, now confirmed transaction. Hold those
+        // writes too, so a landing cannot undo them before they are answered.
+        for op in ops {
+            self.local.note(op, self.clock);
+        }
         self.marked_from = None;
         self.queued_through = self.clock;
         self.parked = false;
