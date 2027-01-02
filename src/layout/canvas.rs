@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::models::MirrorMode;
-use egui::{Pos2, Vec2};
+use egui::{Pos2, Rect, Vec2};
 use uuid::Uuid;
 
 /// Canonical schematic grid (aligned with LLM + schematic_gen guidance).
@@ -939,6 +939,11 @@ pub struct LabelAnchor {
 
 #[derive(Clone)]
 pub struct NetLabel {
+    /// Electrical scope retained through editor hydration and save.
+    pub kicad_global_scope: bool,
+    /// Authored glyph height in nanometres. `None` keeps the default size.
+    pub text_height_nm: Option<u32>,
+    pub shape: Option<crate::models::GlobalLabelShape>,
     /// Stable identity preserved across save/load (diff-friendly documents).
     pub id: Uuid,
     pub name: String,
@@ -950,6 +955,16 @@ pub struct NetLabel {
     /// document written before this field existed — both behave exactly as
     /// they did before: nothing re-anchors them.
     pub anchor: Option<LabelAnchor>,
+}
+
+impl NetLabel {
+    pub(crate) fn electrical_kind(&self, promoted: bool) -> crate::models::NetLabelKind {
+        if promoted {
+            crate::models::NetLabelKind::Global
+        } else {
+            self.kind
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -988,6 +1003,50 @@ pub struct TextItem {
     pub id: Uuid,
     pub text: String,
     pub pos: Pos2,
+    /// Clockwise degrees.
+    pub rotation_deg: f32,
+    pub layout: Option<crate::models::TextLayout>,
+}
+
+impl TextItem {
+    /// The box the painted text fills, in world units.
+    pub fn world_rect(&self) -> Rect {
+        text_world_rect(
+            self.pos,
+            &self.text,
+            f64::from(self.rotation_deg),
+            self.layout,
+        )
+    }
+}
+
+/// See [`TextItem::world_rect`]. Glyph widths are estimated on the wide side.
+pub fn text_world_rect(
+    pos: Pos2,
+    text: &str,
+    rotation_deg: f64,
+    layout: Option<crate::models::TextLayout>,
+) -> Rect {
+    const CHAR_WIDTH_EM: f32 = 0.62;
+    const LINE_HEIGHT_EM: f32 = 1.2;
+    let placed = crate::layout::text_placement::PlacedText::sheet_text(rotation_deg, layout);
+    let em = placed.height_mm as f32 * sch_world_per_mm();
+    let (mut columns, mut lines) = (1, 0);
+    for line in text.split('\n') {
+        columns = columns.max(line.chars().count());
+        lines += 1;
+    }
+    let (length, height) = (
+        columns as f32 * em * CHAR_WIDTH_EM,
+        lines as f32 * em * LINE_HEIGHT_EM,
+    );
+    let [dx, dy] = placed.center_shift(length.into(), height.into());
+    let size = if placed.vertical {
+        Vec2::new(height, length)
+    } else {
+        Vec2::new(length, height)
+    };
+    Rect::from_center_size(pos + Vec2::new(dx as f32, dy as f32), size)
 }
 
 /// P4 hierarchy: a parent-side sheet-symbol instance in the render/gesture
@@ -1108,7 +1167,14 @@ impl CanvasSnapshot {
                         && a.end_hier == b.end_hier
                 })
             && self.net_labels.iter().zip(&other.net_labels).all(|(a, b)| {
-                a.id == b.id && a.name == b.name && a.pos == b.pos && a.kind == b.kind
+                a.id == b.id
+                    && a.name == b.name
+                    && a.pos == b.pos
+                    && a.kind == b.kind
+                    && a.kicad_global_scope == b.kicad_global_scope
+                    && a.shape == b.shape
+                    && a.rotation_deg == b.rotation_deg
+                    && a.text_height_nm == b.text_height_nm
             })
             && self
                 .junctions
@@ -1129,7 +1195,13 @@ impl CanvasSnapshot {
                 .text_items
                 .iter()
                 .zip(&other.text_items)
-                .all(|(a, b)| a.id == b.id && a.text == b.text && a.pos == b.pos)
+                .all(|(a, b)| {
+                    a.id == b.id
+                        && a.text == b.text
+                        && a.pos == b.pos
+                        && a.rotation_deg == b.rotation_deg
+                        && a.layout == b.layout
+                })
             && self.sheet_symbols.len() == other.sheet_symbols.len()
             && self.hier_ports.len() == other.hier_ports.len()
             && self
@@ -1516,6 +1588,51 @@ mod tests {
         for edit in edits {
             let mut changed = baseline.clone();
             edit(&mut changed.symbols[0]);
+            assert!(!baseline.content_eq(&changed));
+        }
+    }
+
+    #[test]
+    fn snapshot_detects_label_size_and_note_layout_edits() {
+        let baseline = CanvasSnapshot {
+            symbols: vec![],
+            wire_segments: vec![],
+            net_labels: vec![NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
+                id: Uuid::new_v4(),
+                name: "SIG".into(),
+                pos: Pos2::ZERO,
+                kind: Default::default(),
+                rotation_deg: 0.0,
+                anchor: None,
+            }],
+            junctions: vec![],
+            no_connects: vec![],
+            power_symbols: vec![],
+            text_items: vec![TextItem {
+                id: Uuid::new_v4(),
+                text: "note".into(),
+                pos: Pos2::ZERO,
+                rotation_deg: 0.0,
+                layout: None,
+            }],
+            bus_paths: vec![],
+            bus_entries: vec![],
+            sheet_symbols: vec![],
+            hier_ports: vec![],
+        };
+        assert!(baseline.content_eq(&baseline.clone()));
+        let edits: [fn(&mut CanvasSnapshot); 4] = [
+            |s| s.net_labels[0].kicad_global_scope = true,
+            |s| s.net_labels[0].text_height_nm = Some(2_540_000),
+            |s| s.text_items[0].rotation_deg = 90.0,
+            |s| s.text_items[0].layout = Some(Default::default()),
+        ];
+        for edit in edits {
+            let mut changed = baseline.clone();
+            edit(&mut changed);
             assert!(!baseline.content_eq(&changed));
         }
     }
@@ -2011,6 +2128,9 @@ mod tests {
 
         let mut labels = vec![
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 name: "VBUS".into(),
                 pos: pin2 + label_offset,
@@ -2024,6 +2144,9 @@ mod tests {
             // Hand-placed: no anchor, so nothing may move it. This is the
             // "an absent anchor behaves exactly as today" half.
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 name: "MANUAL".into(),
                 pos: Pos2::new(500.0, 500.0),
@@ -2130,6 +2253,9 @@ mod tests {
         let label_offset = Vec2::new(80.0, 0.0);
         let label_pos = pin2 + label_offset;
         let mut labels = vec![NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "VBUS".into(),
             pos: label_pos,
@@ -2199,6 +2325,9 @@ mod tests {
             fields: BTreeMap::new(),
         };
         let mut labels = vec![NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "VBUS".into(),
             pos: Pos2::new(400.0, 400.0),

@@ -56,6 +56,7 @@ pub fn delete_sheet_from_document(
     doc.power_symbols.retain(|item| item.sheet_id != sheet_id);
     doc.no_connects.retain(|item| item.sheet_id != sheet_id);
     doc.text_items.retain(|item| item.sheet_id != sheet_id);
+    doc.artwork.retain(|item| item.sheet_id != sheet_id);
     doc.buses.retain(|item| item.sheet_id != sheet_id);
     doc.bus_paths.retain(|item| item.sheet_id != sheet_id);
     doc.bus_entries.retain(|item| item.sheet_id != sheet_id);
@@ -191,6 +192,41 @@ pub(crate) fn flush_projection_to_v2(
         .collect();
 
     doc.symbols.retain(|s| s.sheet_id != sheet_id);
+    // A resolved imported label can temporarily join wire paths with distinct
+    // authored net seeds. Keep those seeds when flushing their display values.
+    let imported_names: std::collections::BTreeSet<_> = doc
+        .net_labels
+        .iter()
+        .filter(|label| label.sheet_id == sheet_id && label.kicad_global_scope)
+        .map(|label| label.name.as_str())
+        .collect();
+    let core_sheet = crate::core::SheetId::new(sheet_id.clone());
+    let connectivity = editor.core.connectivity();
+    let wire_seeds: std::collections::HashMap<_, _> = if imported_names.is_empty() {
+        Default::default()
+    } else {
+        doc.wire_segments
+            .iter()
+            .filter(|wire| wire.sheet_id == sheet_id)
+            .filter_map(|wire| {
+                let resolved_id = connectivity
+                    .edge_nets
+                    .get(&(core_sheet.clone(), crate::core::WireEdgeId::new(wire.id)))?;
+                let name = connectivity.nets.get(resolved_id)?.name.as_deref()?;
+                imported_names.contains(name).then(|| {
+                    (
+                        wire.id,
+                        (
+                            resolved_id.into_uuid(),
+                            name.to_owned(),
+                            wire.net_id,
+                            wire.net_name.clone(),
+                        ),
+                    )
+                })
+            })
+            .collect()
+    };
     doc.wire_segments.retain(|w| w.sheet_id != sheet_id);
     doc.net_labels.retain(|l| l.sheet_id != sheet_id);
     doc.junctions.retain(|j| j.sheet_id != sheet_id);
@@ -199,7 +235,8 @@ pub(crate) fn flush_projection_to_v2(
     doc.text_items.retain(|t| t.sheet_id != sheet_id);
     // Legacy `doc.buses` are migration input only; the editor never projects
     // them (skipped stubs stay in core and pass through export_v2 untouched), so
-    // flush must not retain/re-emit them here.
+    // flush must not retain/re-emit them here. `doc.artwork` is the same: the
+    // canvas draws it from core and no gesture edits it.
     doc.bus_paths.retain(|b| b.sheet_id != sheet_id);
     doc.bus_entries.retain(|e| e.sheet_id != sheet_id);
     doc.erc_markers.retain(|m| m.sheet_id != sheet_id);
@@ -213,44 +250,56 @@ pub(crate) fn flush_projection_to_v2(
             .map(|s| symbol_to_document(s, &sheet_id, part_cache)),
     );
     doc.wire_segments
-        .extend(editor.wire_segments.iter().map(|seg| DocumentWireSegment {
-            id: seg.id,
-            sheet_id: sheet_id.clone(),
-            start: doc_point(seg.start),
-            end: doc_point(seg.end),
-            // tokito#504 M2 review fix: never persist the DEFAULT_NET_NAME
-            // placeholder ("NET", what an unnamed wire's `.net` field
-            // defaults to) as an explicit core net name. Core's
-            // `NameSource::Persistent` (an already-set `logical_net.name`)
-            // is sticky for that net_id's lifetime — sending the placeholder
-            // would permanently lock "NET" as the net's identity and
-            // outrank any power port or label placed on it later, which the
-            // pre-core native engine never did (it recomputed naming fresh
-            // every refresh with no memory). `net_id` still flows through
-            // unconditionally so the wire's own persisted identity stays
-            // stable across edits; only the NAME hint is suppressed for a
-            // still-genuinely-unnamed wire, leaving it free for
-            // `ConnectivitySnapshot` to name from a label/power/pin.
-            net_name: real_net_name(&seg.net).and_then(|name| {
-                if super::local_join_guard::suppress_wire_net_name(
-                    editor.core.document(),
-                    &sheet_id,
-                    seg.net_id,
-                    &name,
-                ) {
-                    None
+        .extend(editor.wire_segments.iter().map(|seg| {
+            let saved_seed = wire_seeds
+                .get(&seg.id)
+                .filter(|(id, name, _, _)| *id == seg.net_id && *name == seg.net);
+            DocumentWireSegment {
+                id: seg.id,
+                sheet_id: sheet_id.clone(),
+                start: doc_point(seg.start),
+                end: doc_point(seg.end),
+                // tokito#504 M2 review fix: never persist the DEFAULT_NET_NAME
+                // placeholder ("NET", what an unnamed wire's `.net` field
+                // defaults to) as an explicit core net name. Core's
+                // `NameSource::Persistent` (an already-set `logical_net.name`)
+                // is sticky for that net_id's lifetime — sending the placeholder
+                // would permanently lock "NET" as the net's identity and
+                // outrank any power port or label placed on it later, which the
+                // pre-core native engine never did (it recomputed naming fresh
+                // every refresh with no memory). `net_id` still flows through
+                // unconditionally so the wire's own persisted identity stays
+                // stable across edits; only the NAME hint is suppressed for a
+                // still-genuinely-unnamed wire, leaving it free for
+                // `ConnectivitySnapshot` to name from a label/power/pin.
+                net_name: if let Some((_, _, _, name)) = saved_seed {
+                    name.clone()
                 } else {
-                    Some(name)
-                }
-            }),
-            net_id: Some(seg.net_id),
-            start_pin: seg.start_pin.as_ref().map(pin_anchor_to_document),
-            end_pin: seg.end_pin.as_ref().map(pin_anchor_to_document),
-            start_hier: seg.start_hier.as_ref().map(hier_anchor_to_document),
-            end_hier: seg.end_hier.as_ref().map(hier_anchor_to_document),
+                    real_net_name(&seg.net).and_then(|name| {
+                        if super::local_join_guard::suppress_wire_net_name(
+                            editor.core.document(),
+                            &sheet_id,
+                            seg.net_id,
+                            &name,
+                        ) {
+                            None
+                        } else {
+                            Some(name)
+                        }
+                    })
+                },
+                net_id: saved_seed.map_or(Some(seg.net_id), |(_, _, id, _)| *id),
+                start_pin: seg.start_pin.as_ref().map(pin_anchor_to_document),
+                end_pin: seg.end_pin.as_ref().map(pin_anchor_to_document),
+                start_hier: seg.start_hier.as_ref().map(hier_anchor_to_document),
+                end_hier: seg.end_hier.as_ref().map(hier_anchor_to_document),
+            }
         }));
     doc.net_labels
         .extend(editor.net_labels.iter().map(|l| DocumentNetLabel {
+            kicad_global_scope: l.kicad_global_scope,
+            text_height_nm: l.text_height_nm,
+            shape: l.shape,
             id: l.id,
             sheet_id: sheet_id.clone(),
             name: l.name.clone(),
@@ -296,7 +345,8 @@ pub(crate) fn flush_projection_to_v2(
             sheet_id: sheet_id.clone(),
             text: t.text.clone(),
             position: doc_point(t.pos),
-            rotation: 0.0,
+            rotation: f64::from(t.rotation_deg),
+            layout: t.layout,
         }));
     doc.bus_paths.extend(editor.bus_paths.iter().map(|b| {
         crate::models::DocumentBusPath {
@@ -427,6 +477,7 @@ pub fn hydrate_navigated_sheet(
         None
     };
     hydrate_projection_from_v2(editor, settled.as_ref().unwrap_or(doc), sheet_id);
+    editor.accept_derived_projection_baseline();
     editor.pending_zoom_frame = None;
     editor.request_zoom_fit();
 }
@@ -531,6 +582,9 @@ pub(super) fn hydrate_sheet_geometry(
                 pos,
             );
             NetLabel {
+                kicad_global_scope: l.kicad_global_scope,
+                text_height_nm: l.text_height_nm,
+                shape: l.shape,
                 id: l.id,
                 name: l.name.clone(),
                 pos,
@@ -584,6 +638,8 @@ pub(super) fn hydrate_sheet_geometry(
             id: t.id,
             text: t.text.clone(),
             pos: Pos2::new(t.position.x as f32, t.position.y as f32),
+            rotation_deg: t.rotation as f32,
+            layout: t.layout,
         })
         .collect();
     editor.bus_paths = doc
@@ -1003,6 +1059,92 @@ fn orientation_to_deg(o: PinOrientation) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_child_artwork() -> SchematicDocument {
+        use crate::core::{ArtImage, ArtPoint, ArtPolyline, ArtworkShape};
+
+        let mut doc = SchematicDocument::empty();
+        let mut child = doc.sheets[0].clone();
+        child.id = "child".into();
+        child.name = "Child".into();
+        child.path = "/child".into();
+        doc.sheets.push(child);
+        for (id, shape) in [
+            (
+                1,
+                ArtworkShape::Polyline(ArtPolyline {
+                    points: vec![
+                        ArtPoint::new(317_500_001, 0),
+                        ArtPoint::new(330_200_000, 12_700_000),
+                    ],
+                    stroke: Default::default(),
+                    fill: Default::default(),
+                }),
+            ),
+            (
+                2,
+                ArtworkShape::Image(ArtImage {
+                    center: ArtPoint::new(317_500_000, -254_000_000),
+                    width_nm: 25_400_000,
+                    height_nm: 12_700_000,
+                    png: "iVBORw0KGgo=".into(),
+                }),
+            ),
+        ] {
+            doc.artwork.push(crate::models::DocumentArtwork {
+                id: Uuid::from_u128(id),
+                sheet_id: "child".into(),
+                shape,
+            });
+        }
+        doc
+    }
+
+    #[test]
+    fn a_sheet_with_only_artwork_opens_framed_on_it() {
+        let mut editor = SchematicEditor {
+            active_sheet_id: "child".into(),
+            ..SchematicEditor::default()
+        };
+        crate::engine::editor::document::load_document(&mut editor, with_child_artwork()).unwrap();
+        editor.pending_zoom_fit = true;
+        let view = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        editor.apply_zoom_fit_if_pending(view, Pos2::ZERO);
+        // The far corners of the line and the picture, in world units.
+        for corner in [Pos2::new(10_400.0, 400.0), Pos2::new(9_600.0, -8_200.0)] {
+            let at = editor.viewport.world_to_screen(Pos2::ZERO, corner);
+            assert!(view.contains(at), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn artwork_survives_edit_save_and_reopen_and_goes_with_its_sheet() {
+        use crate::engine::editor::document::{export_document, load_document};
+
+        let mut saved = with_child_artwork();
+        let before = serde_json::to_value(&saved.artwork).unwrap();
+        for _ in 0..2 {
+            let mut editor = SchematicEditor {
+                active_sheet_id: "child".into(),
+                ..SchematicEditor::default()
+            };
+            load_document(&mut editor, saved.clone()).unwrap();
+            assert_eq!(editor.active_artwork().count(), 2);
+            editor.text_items.push(crate::layout::canvas::TextItem {
+                id: Uuid::new_v4(),
+                pos: Pos2::new(40.0, 40.0),
+                text: "note".into(),
+                rotation_deg: 0.0,
+                layout: None,
+            });
+            export_document(&editor, &Default::default(), &mut saved);
+            let text = serde_json::to_string(&saved).unwrap();
+            saved = serde_json::from_str(&text).unwrap();
+            assert_eq!(serde_json::to_value(&saved.artwork).unwrap(), before);
+        }
+        delete_sheet_from_document(&mut saved, "child").unwrap();
+        assert!(saved.artwork.is_empty());
+    }
 
     #[test]
     fn navigation_frames_destination_and_allows_later_erc_focus_990() {
@@ -1528,6 +1670,9 @@ mod tests {
         ] {
             let mut editor = SchematicEditor::default();
             editor.net_labels.push(crate::layout::canvas::NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 name: "SIG".into(),
                 pos: Pos2::new(40.0, 40.0),
@@ -1557,6 +1702,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn global_label_shape_survives_save_reopen_and_undo() {
+        use crate::models::{GlobalLabelShape, NetLabelKind};
+
+        let mut editor = SchematicEditor::default();
+        editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
+            id: Uuid::new_v4(),
+            name: "BUS".into(),
+            pos: Pos2::new(40.0, 40.0),
+            kind: NetLabelKind::Global,
+            rotation_deg: 270.0,
+            anchor: None,
+        });
+        assert!(editor.commit_projection());
+        let old = editor.core.export_v2().unwrap();
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(old_json["net_labels"][0].get("shape").is_none());
+        let old: SchematicDocument = serde_json::from_value(old_json).unwrap();
+        assert_eq!(old.net_labels[0].shape, None);
+
+        editor.net_labels[0].shape = Some(GlobalLabelShape::TriState);
+        assert!(editor.commit_projection());
+        let saved = editor.core.export_v2().unwrap();
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["net_labels"][0]["shape"], "tri_state");
+        let saved = serde_json::from_value(json).unwrap();
+        let mut reopened = SchematicEditor::default();
+        hydrate_active_sheet(&mut reopened, &saved, DEFAULT_SHEET_ID).unwrap();
+        assert_eq!(
+            reopened.net_labels[0].shape,
+            Some(GlobalLabelShape::TriState)
+        );
+        assert_eq!(reopened.net_labels[0].rotation_deg, 270.0);
+
+        editor.undo().expect("undo shape change");
+        assert_eq!(editor.net_labels[0].shape, None);
+        editor.redo().expect("redo shape change");
+        assert_eq!(editor.net_labels[0].shape, Some(GlobalLabelShape::TriState));
+    }
+
     /// An anchored net label / power symbol built by the editor, plus the
     /// symbol carrying the pin it is anchored to.
     fn anchored_annotation_editor() -> (SchematicEditor, Pos2) {
@@ -1584,6 +1772,9 @@ mod tests {
         });
         editor.symbols = vec![sym];
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "SIG".into(),
             pos: pin + offset,

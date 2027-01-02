@@ -196,13 +196,15 @@ struct Builder<'a> {
     document: &'a CoreDocument,
     components: Vec<PhysicalComponent>,
     endpoint_components: BTreeMap<(SheetId, Point), BTreeSet<usize>>,
-    /// Component index that a wire anchors a given sheet pin / port into.
+    wire_segments: BTreeMap<SheetId, Vec<(Point, Point, usize)>>,
+    /// Component index carrying a sheet pin or port.
     sheet_pin_components: BTreeMap<(SheetSymbolId, SheetPinId), usize>,
     port_components: BTreeMap<HierarchicalPortId, usize>,
     /// Component index that a wire anchors a given bus ripper into (P5).
     bus_entry_components: BTreeMap<BusEntryId, usize>,
     /// Component pairs to unify because a sheet pin binds to a child port.
     hierarchy_unions: Vec<(usize, usize)>,
+    stacked_pin_unions: Vec<(usize, usize)>,
     diagnostics: Vec<ConnectivityDiagnostic>,
 }
 
@@ -212,24 +214,29 @@ impl<'a> Builder<'a> {
             document,
             components: Vec::new(),
             endpoint_components: BTreeMap::new(),
+            wire_segments: BTreeMap::new(),
             sheet_pin_components: BTreeMap::new(),
             port_components: BTreeMap::new(),
             bus_entry_components: BTreeMap::new(),
             hierarchy_unions: Vec::new(),
+            stacked_pin_unions: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
 
     fn build(mut self) -> ConnectivitySnapshot {
-        self.collect_physical_components();
+        self.collect_physical_components(None);
         self.attach_names();
         self.bind_hierarchy();
         self.attach_bus_members();
         self.resolve_named_components()
     }
 
-    fn collect_physical_components(&mut self) {
+    fn collect_physical_components(&mut self, only_sheet: Option<&SheetId>) {
         for (sheet_id, sheet) in &self.document.sheets {
+            if only_sheet.is_some_and(|id| id != sheet_id) {
+                continue;
+            }
             let mut adjacency = BTreeMap::<ConnectionPoint, BTreeSet<ConnectionPoint>>::new();
             let mut point_positions = BTreeMap::<ConnectionPoint, Point>::new();
 
@@ -252,6 +259,7 @@ impl<'a> Builder<'a> {
 
             let mut edge_records = Vec::new();
             let mut edges_by_point = BTreeMap::<ConnectionPoint, Vec<usize>>::new();
+            let mut segments = Vec::new();
             for (path_id, path) in &sheet.wire_paths {
                 for (edge_id, edge) in &path.edges {
                     let start = ConnectionPoint::from(&edge.start.anchor);
@@ -275,6 +283,7 @@ impl<'a> Builder<'a> {
                         .entry(end.clone())
                         .or_default()
                         .push(record_index);
+                    segments.push((edge.start.position, edge.end.position));
                     edge_records.push((*path_id, *edge_id, start, end, path.logical_net));
                 }
             }
@@ -342,6 +351,13 @@ impl<'a> Builder<'a> {
                     .copied()
                     .collect();
                 for record_index in component_edges {
+                    if !sheet.hierarchical_ports.is_empty() || !sheet.sheet_symbols.is_empty() {
+                        let (start, end) = segments[record_index];
+                        self.wire_segments
+                            .entry(sheet_id.clone())
+                            .or_default()
+                            .push((start, end, component_index));
+                    }
                     let (path_id, edge_id, _, _, logical_net) = &edge_records[record_index];
                     component.paths.insert((sheet_id.clone(), *path_id));
                     component.edges.insert((sheet_id.clone(), *edge_id));
@@ -360,15 +376,37 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn attached_bus_names<'s>(&self, sheet: &'s crate::core::Sheet) -> BTreeSet<&'s str> {
+        sheet
+            .bus_entries
+            .values()
+            .filter(|entry| self.bus_entry_components.contains_key(&entry.id))
+            .map(|entry| entry.member.as_str())
+            .collect()
+    }
+
     fn attach_names(&mut self) {
         for (sheet_id, sheet) in &self.document.sheets {
-            for label in sheet.labels.values() {
-                let Some(component) =
+            let attached_labels: Vec<_> = sheet
+                .labels
+                .values()
+                .filter_map(|label| {
                     self.single_component_at(sheet_id, label.position, Some(label.id), None)
-                else {
-                    continue;
-                };
-                let (priority, source, scope) = match label.kind {
+                        .map(|component| (label, component))
+                })
+                .collect();
+            let bus_names = self.attached_bus_names(sheet);
+            let global_names: BTreeSet<_> = attached_labels
+                .iter()
+                .filter(|(label, _)| label.kind == NetLabelKind::Global)
+                .map(|(label, _)| label.name.as_str())
+                .collect();
+            for (label, component) in attached_labels {
+                let kind = label.electrical_kind(
+                    global_names.contains(label.name.as_str())
+                        && !bus_names.contains(label.name.as_str()),
+                );
+                let (priority, source, scope) = match kind {
                     NetLabelKind::Local => (
                         1,
                         NameSource::Local,
@@ -439,7 +477,14 @@ impl<'a> Builder<'a> {
         // Every port that carries copper names its child net.
         for (sheet_id, sheet) in &self.document.sheets {
             for (port_id, port) in &sheet.hierarchical_ports {
-                if let Some(&component) = self.port_components.get(port_id) {
+                let component = self
+                    .port_components
+                    .get(port_id)
+                    .copied()
+                    .or_else(|| self.hierarchy_component_at(sheet_id, port.position));
+                if let Some(component) = component {
+                    self.port_components.insert(*port_id, component);
+                    self.components[component].ports.insert(*port_id);
                     self.components[component].names.push(NameCandidate {
                         priority: 2,
                         source: NameSource::Hierarchical,
@@ -453,11 +498,11 @@ impl<'a> Builder<'a> {
         // Group sheet-symbol instances by the child sheet they reference, and
         // index the first instance per SheetSymbolId in sheet order (matching
         // `CoreDocument::sheet_symbol` in O(1) instead of scanning per child).
-        let mut first_by_id: HashMap<SheetSymbolId, &'a SheetSymbol> = HashMap::new();
+        let mut first_by_id: HashMap<SheetSymbolId, (&SheetId, &'a SheetSymbol)> = HashMap::new();
         let mut instances_by_child: BTreeMap<SheetId, Vec<SheetSymbolId>> = BTreeMap::new();
-        for sheet in self.document.sheets.values() {
+        for (sheet_id, sheet) in &self.document.sheets {
             for (id, instance) in &sheet.sheet_symbols {
-                first_by_id.entry(*id).or_insert(instance);
+                first_by_id.entry(*id).or_insert((sheet_id, instance));
                 instances_by_child
                     .entry(instance.child.clone())
                     .or_default()
@@ -479,7 +524,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let instance_id = instances[0];
-            let Some(&instance) = first_by_id.get(&instance_id) else {
+            let Some(&(parent, instance)) = first_by_id.get(&instance_id) else {
                 continue;
             };
             // Child ports indexed by name (validation forbids duplicates).
@@ -496,10 +541,22 @@ impl<'a> Builder<'a> {
                 pin_names.insert(pin.name.as_str());
                 match port_by_name.get(pin.name.as_str()) {
                     Some(port_id) => {
-                        if let (Some(&sheet_pin_component), Some(&port_component)) = (
-                            self.sheet_pin_components.get(&(instance_id, *pin_id)),
-                            self.port_components.get(port_id),
-                        ) {
+                        let sheet_pin_component = self
+                            .sheet_pin_components
+                            .get(&(instance_id, *pin_id))
+                            .copied()
+                            .or_else(|| {
+                                let position = instance.absolute_pin_position(*pin_id)?;
+                                self.hierarchy_component_at(parent, position)
+                            });
+                        if let Some(component) = sheet_pin_component {
+                            self.components[component]
+                                .sheet_pins
+                                .insert((instance_id, *pin_id));
+                        }
+                        if let (Some(sheet_pin_component), Some(&port_component)) =
+                            (sheet_pin_component, self.port_components.get(port_id))
+                        {
                             self.hierarchy_unions
                                 .push((sheet_pin_component, port_component));
                         }
@@ -629,6 +686,73 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn hierarchy_component_at(&mut self, sheet: &SheetId, position: Point) -> Option<usize> {
+        let mut candidates = self
+            .endpoint_components
+            .get(&(sheet.clone(), position))
+            .cloned()
+            .unwrap_or_default();
+        for &(start, end, component) in self.wire_segments.get(sheet).into_iter().flatten() {
+            if position.is_on_orthogonal_segment(start, end) {
+                candidates.insert(component);
+            }
+        }
+        match candidates.len() {
+            0 => None,
+            1 => candidates.first().copied(),
+            _ => self.stacked_pin_component(sheet, position, &candidates),
+        }
+    }
+
+    fn stacked_pin_component(
+        &mut self,
+        sheet: &SheetId,
+        position: Point,
+        candidates: &BTreeSet<usize>,
+    ) -> Option<usize> {
+        // A label can identify unwired copies of a pin, but must never
+        // bridge two independently routed components.
+        if candidates
+            .iter()
+            .filter(|&&id| !self.components[id].edges.is_empty())
+            .nth(1)
+            .is_some()
+        {
+            return None;
+        }
+        let mut stack: Option<(SymbolId, &str)> = None;
+        for index in candidates {
+            let mut has_member = false;
+            for identity in &self.components[*index].pins {
+                let symbol = self
+                    .document
+                    .sheets
+                    .get(sheet)?
+                    .symbols
+                    .get(&identity.symbol)?;
+                if symbol.absolute_pin_position(&identity.key) != Some(position) {
+                    continue;
+                }
+                let name = symbol.pins.get(&identity.key)?.name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let (owner, first) = stack.get_or_insert((identity.symbol, name));
+                if *owner != identity.symbol || !first.eq_ignore_ascii_case(name) {
+                    return None;
+                }
+                has_member = true;
+            }
+            if !has_member {
+                return None;
+            }
+        }
+        let first = *candidates.first()?;
+        self.stacked_pin_unions
+            .extend(candidates.iter().skip(1).map(|other| (first, *other)));
+        Some(first)
+    }
+
     fn single_component_at(
         &mut self,
         sheet: &SheetId,
@@ -636,13 +760,15 @@ impl<'a> Builder<'a> {
         label: Option<LabelId>,
         port: Option<PowerPortId>,
     ) -> Option<usize> {
-        let lookup = self
-            .endpoint_components
-            .get(&(sheet.clone(), position))
-            .map(|components| (components.len(), components.first().copied()));
+        let candidates = self.endpoint_components.get(&(sheet.clone(), position))?;
+        if candidates.len() == 1 {
+            return candidates.first().copied();
+        }
+        let candidates = candidates.clone();
+        let lookup = self.stacked_pin_component(sheet, position, &candidates);
         match lookup {
-            Some((1, first)) => first,
-            Some((len, _)) if len > 1 => {
+            Some(index) => Some(index),
+            None => {
                 if let Some(label) = label {
                     self.diagnostics
                         .push(ConnectivityDiagnostic::AmbiguousLabelAttachment {
@@ -661,7 +787,6 @@ impl<'a> Builder<'a> {
                 }
                 None
             }
-            _ => None,
         }
     }
 
@@ -676,7 +801,7 @@ impl<'a> Builder<'a> {
             }
         }
         // Cross-sheet hierarchy binding: sheet pin ↔ same-named child port.
-        for (left, right) in &self.hierarchy_unions {
+        for (left, right) in self.hierarchy_unions.iter().chain(&self.stacked_pin_unions) {
             sets.union(*left, *right);
         }
 
@@ -772,6 +897,111 @@ impl<'a> Builder<'a> {
             snapshot.nets.insert(id, net);
         }
         snapshot
+    }
+}
+
+#[derive(Default)]
+struct ImportedLabelAttachments<'a> {
+    locals: BTreeSet<LabelId>,
+    globals: BTreeMap<&'a str, BTreeSet<LabelId>>,
+    bus_names: BTreeSet<&'a str>,
+}
+
+fn imported_label_attachments<'a>(
+    document: &'a CoreDocument,
+    sheet_id: &SheetId,
+) -> ImportedLabelAttachments<'a> {
+    let mut attachments = ImportedLabelAttachments::default();
+    let Some(sheet) = document.sheets.get(sheet_id) else {
+        return attachments;
+    };
+    if !sheet.labels.values().any(|label| label.kicad_global_scope) {
+        return attachments;
+    }
+    let mut builder = Builder::new(document);
+    builder.collect_physical_components(Some(sheet_id));
+    for label in sheet.labels.values() {
+        let local = label.kind == NetLabelKind::Local && label.kicad_global_scope;
+        let global = label.kind == NetLabelKind::Global;
+        if !(local || global)
+            || builder
+                .single_component_at(sheet_id, label.position, None, None)
+                .is_none()
+        {
+            continue;
+        }
+        if local {
+            attachments.locals.insert(label.id);
+        } else {
+            attachments
+                .globals
+                .entry(label.name.as_str())
+                .or_default()
+                .insert(label.id);
+        }
+    }
+    attachments.bus_names = builder.attached_bus_names(sheet);
+    attachments
+}
+
+pub(crate) fn promoted_imported_labels(
+    document: &CoreDocument,
+    sheet_id: &SheetId,
+) -> BTreeSet<LabelId> {
+    let attachments = imported_label_attachments(document, sheet_id);
+    attachments
+        .locals
+        .into_iter()
+        .filter(|id| {
+            let name = document.sheets[sheet_id].labels[id].name.as_str();
+            attachments.globals.contains_key(name) && !attachments.bus_names.contains(name)
+        })
+        .collect()
+}
+
+pub(crate) fn retain_imported_label_scope(before: &CoreDocument, after: &mut CoreDocument) {
+    let changed: Vec<_> = after
+        .sheets
+        .iter()
+        .filter(|(id, sheet)| {
+            before.sheets.get(*id) != Some(*sheet)
+                && sheet.labels.values().any(|label| label.kicad_global_scope)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in changed {
+        let original = imported_label_attachments(before, &id);
+        let current = imported_label_attachments(after, &id);
+        let invalid: Vec<_> = after.sheets[&id]
+            .labels
+            .values()
+            .filter(|label| label.kicad_global_scope)
+            .filter(|label| {
+                let unchanged_name = before
+                    .sheets
+                    .get(&id)
+                    .and_then(|sheet| sheet.labels.get(&label.id))
+                    .is_some_and(|old| old.name == label.name);
+                let name = label.name.as_str();
+                !(unchanged_name
+                    && original.locals.contains(&label.id)
+                    && current.locals.contains(&label.id)
+                    && original
+                        .globals
+                        .get(name)
+                        .zip(current.globals.get(name))
+                        .is_some_and(|(old, new)| old.is_subset(new)))
+            })
+            .map(|label| label.id)
+            .collect();
+        let sheet = after.sheets.get_mut(&id).expect("changed sheet exists");
+        for label in invalid {
+            sheet
+                .labels
+                .get_mut(&label)
+                .expect("invalid label exists")
+                .kicad_global_scope = false;
+        }
     }
 }
 

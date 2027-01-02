@@ -310,6 +310,7 @@ pub(crate) fn sheet_of(doc: &CoreDocument, key: &SchematicKey) -> Option<crate::
             SchematicKey::HierarchicalPort(id) => sheet.hierarchical_ports.contains_key(id),
             SchematicKey::BusPath(id) => sheet.bus_paths.contains_key(id),
             SchematicKey::BusEntry(id) => sheet.bus_entries.contains_key(id),
+            SchematicKey::Artwork(id) => sheet.artwork.contains_key(id),
             SchematicKey::Document
             | SchematicKey::Sheet(_)
             | SchematicKey::Net(_)

@@ -503,6 +503,9 @@ fn legacy_fake_hierarchy() -> CoreDocument {
     root.labels.insert(
         LabelId::new(uuid(0xA001)),
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: LabelId::new(uuid(0xA001)),
             name: "sub/CLK".into(),
             kind: NetLabelKind::Hierarchical,
@@ -514,6 +517,9 @@ fn legacy_fake_hierarchy() -> CoreDocument {
     child.labels.insert(
         LabelId::new(uuid(0xA002)),
         NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: LabelId::new(uuid(0xA002)),
             name: "CLK".into(),
             kind: NetLabelKind::Hierarchical,
@@ -997,4 +1003,33 @@ fn acyclic_instantiation_dag_is_valid() {
             .any(|e| matches!(e, ValidationError::SheetInstantiationCycle { .. })),
         "a DAG must not be flagged as a cycle"
     );
+}
+
+#[test]
+fn child_port_attaches_to_wire_interior_but_refuses_crossing() {
+    let mut document = canonical_hierarchy();
+    let child = document.sheets.get_mut(&SheetId::new("sub")).unwrap();
+    child.wire_paths.clear();
+    let left = free_node(501, Point::new(300, 500));
+    let right = free_node(502, Point::new(700, 500));
+    let horizontal = single_edge_path(503, free_endpoint(&left), free_endpoint(&right));
+    child.wire_paths.insert(horizontal.id, horizontal);
+    child.nodes.insert(left.id, left);
+    child.nodes.insert(right.id, right);
+
+    let snapshot = ConnectivitySnapshot::build(&document);
+    let net = snapshot.port_nets[&port_id()];
+    assert_eq!(snapshot.sheet_pin_nets[&(ss_id(), pin_id())], net);
+    assert_eq!(snapshot.nets[&net].edges.len(), 2);
+
+    let child = document.sheets.get_mut(&SheetId::new("sub")).unwrap();
+    let top = free_node(504, Point::new(500, 300));
+    let bottom = free_node(505, Point::new(500, 700));
+    let vertical = single_edge_path(506, free_endpoint(&top), free_endpoint(&bottom));
+    child.wire_paths.insert(vertical.id, vertical);
+    child.nodes.insert(top.id, top);
+    child.nodes.insert(bottom.id, bottom);
+    let snapshot = ConnectivitySnapshot::build(&document);
+    assert!(!snapshot.port_nets.contains_key(&port_id()));
+    assert_eq!(snapshot.nets.len(), 3);
 }

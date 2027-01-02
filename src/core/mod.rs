@@ -5,6 +5,7 @@
 //! crates so dependencies remain acyclic.
 #![forbid(unsafe_code)]
 
+mod artwork;
 mod bus;
 mod commands;
 mod connectivity;
@@ -16,6 +17,7 @@ mod model;
 mod routing;
 mod validation;
 
+pub use artwork::*;
 pub use bus::*;
 pub use commands::*;
 pub use connectivity::*;

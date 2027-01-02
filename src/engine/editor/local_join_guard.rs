@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::core::{
-    Anchor, CoreDocument, NetId, NetLabelKind as CoreNetLabelKind, PinKey, Point, SheetId, SymbolId,
+    Anchor, CoreDocument, NetId, NetLabelKind as CoreNetLabelKind, PinKey, Point, SheetId,
+    SymbolId, WirePathId,
 };
 use crate::models::NetLabelKind;
 use uuid::Uuid;
@@ -56,8 +57,7 @@ impl NamingSources {
 
 #[derive(Debug, Default, Clone)]
 struct Component {
-    sheet: SheetId,
-    net_ids: BTreeSet<NetId>,
+    paths: BTreeSet<WirePathId>,
     local_names: BTreeSet<String>,
     has_non_local_label: bool,
     has_power: bool,
@@ -103,7 +103,9 @@ fn single_component_at(
     }
 }
 
-fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> Vec<Component> {
+fn collect_sheet_components(doc: &CoreDocument, sheet_id: &SheetId) -> Vec<Component> {
+    let sheet = &doc.sheets[sheet_id];
+    let promoted = crate::core::promoted_imported_labels(doc, sheet_id);
     let mut adjacency = BTreeMap::<ConnectionPoint, BTreeSet<ConnectionPoint>>::new();
     let mut point_positions = BTreeMap::<ConnectionPoint, Point>::new();
 
@@ -120,7 +122,7 @@ fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> V
 
     let mut edge_records = Vec::new();
     let mut edges_by_point = BTreeMap::<ConnectionPoint, Vec<usize>>::new();
-    for path in sheet.wire_paths.values() {
+    for (&path_id, path) in &sheet.wire_paths {
         for edge in path.edges.values() {
             let start = ConnectionPoint::from(&edge.start.anchor);
             let end = ConnectionPoint::from(&edge.end.anchor);
@@ -143,7 +145,7 @@ fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> V
                 .entry(end.clone())
                 .or_default()
                 .push(record_index);
-            edge_records.push(path.logical_net);
+            edge_records.push(path_id);
         }
     }
 
@@ -167,21 +169,16 @@ fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> V
         }
 
         let component_index = components.len();
-        let mut component = Component {
-            sheet: sheet_id.clone(),
-            ..Component::default()
-        };
+        let mut component = Component::default();
         let component_edges: BTreeSet<usize> = points
             .iter()
             .filter_map(|point| edges_by_point.get(point))
             .flatten()
             .copied()
             .collect();
-        for record_index in component_edges {
-            if let Some(net) = edge_records[record_index] {
-                component.net_ids.insert(net);
-            }
-        }
+        component
+            .paths
+            .extend(component_edges.into_iter().map(|index| edge_records[index]));
         for point in &points {
             if let Some(position) = point_positions.get(point) {
                 endpoint_components
@@ -197,7 +194,7 @@ fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> V
         let Some(index) = single_component_at(&endpoint_components, label.position) else {
             continue;
         };
-        match label.kind {
+        match label.electrical_kind(promoted.contains(&label.id)) {
             CoreNetLabelKind::Local => {
                 components[index].local_names.insert(label.name.clone());
             }
@@ -215,28 +212,41 @@ fn collect_sheet_components(sheet_id: &SheetId, sheet: &crate::core::Sheet) -> V
     components
 }
 
-fn all_components(doc: &CoreDocument) -> Vec<Component> {
-    doc.sheets
-        .iter()
-        .flat_map(|(sheet_id, sheet)| collect_sheet_components(sheet_id, sheet))
-        .collect()
-}
+type NetSheets<'a> = BTreeMap<NetId, BTreeMap<&'a SheetId, bool>>;
+type JoinPairs = BTreeSet<(NetId, SheetId, SheetId)>;
 
-pub fn local_cross_sheet_join_pairs(doc: &CoreDocument) -> BTreeSet<(NetId, SheetId, SheetId)> {
-    let components = all_components(doc);
-    let mut out = BTreeSet::new();
-    // A large power net can have thousands of components on just a few sheets.
-    // Each sheet contributes once, with any Local-only component remembered.
-    let mut by_net: BTreeMap<NetId, BTreeMap<&SheetId, bool>> = BTreeMap::new();
-    for component in &components {
-        for net in &component.net_ids {
-            *by_net
-                .entry(*net)
-                .or_default()
-                .entry(&component.sheet)
-                .or_default() |= component.is_local_only();
+fn add_component_nets<'a>(
+    by_net: &mut NetSheets<'a>,
+    sheet: &'a SheetId,
+    components: &[Component],
+    net_for_path: impl Fn(WirePathId) -> Option<NetId>,
+) {
+    for component in components {
+        for net in component
+            .paths
+            .iter()
+            .filter_map(|&path| net_for_path(path))
+        {
+            *by_net.entry(net).or_default().entry(sheet).or_default() |= component.is_local_only();
         }
     }
+}
+
+pub fn local_cross_sheet_join_pairs(doc: &CoreDocument) -> JoinPairs {
+    let mut by_net = NetSheets::new();
+    for (id, sheet) in &doc.sheets {
+        add_component_nets(
+            &mut by_net,
+            id,
+            &collect_sheet_components(doc, id),
+            |path| sheet.wire_paths[&path].logical_net,
+        );
+    }
+    join_pairs(by_net)
+}
+
+fn join_pairs(by_net: NetSheets<'_>) -> JoinPairs {
+    let mut out = BTreeSet::new();
     for (net, sheets) in by_net {
         for (&local, &has_local) in &sheets {
             if !has_local {
@@ -250,6 +260,69 @@ pub fn local_cross_sheet_join_pairs(doc: &CoreDocument) -> BTreeSet<(NetId, Shee
         }
     }
     out
+}
+
+/// Topology for replaying wire-only naming trials against the same projection.
+pub(super) struct NamingJoinTrial<'a> {
+    active: &'a SheetId,
+    active_components: Vec<Component>,
+    foreign_nets: NetSheets<'a>,
+    before_pairs: JoinPairs,
+    foreign_refused: bool,
+}
+
+impl<'a> NamingJoinTrial<'a> {
+    pub(super) fn new(
+        before: &CoreDocument,
+        trial: &'a CoreDocument,
+        active: &str,
+    ) -> Option<Self> {
+        let (active, _) = trial
+            .sheets
+            .get_key_value(&SheetId::new(active.to_owned()))?;
+        let mut foreign_nets = NetSheets::new();
+        for (id, sheet) in &trial.sheets {
+            if id != active {
+                add_component_nets(
+                    &mut foreign_nets,
+                    id,
+                    &collect_sheet_components(trial, id),
+                    |path| sheet.wire_paths[&path].logical_net,
+                );
+            }
+        }
+        let before_pairs = local_cross_sheet_join_pairs(before);
+        let foreign_refused = !join_pairs(foreign_nets.clone()).is_subset(&before_pairs);
+        Some(Self {
+            active,
+            active_components: collect_sheet_components(trial, active),
+            foreign_nets,
+            before_pairs,
+            foreign_refused,
+        })
+    }
+
+    pub(super) fn refused(&self, net_for_path: impl Fn(WirePathId) -> Option<NetId>) -> bool {
+        self.foreign_refused
+            || self.active_components.iter().any(|component| {
+                component
+                    .paths
+                    .iter()
+                    .filter_map(|&path| net_for_path(path))
+                    .any(|net| {
+                        self.foreign_nets.get(&net).is_some_and(|sheets| {
+                            sheets.iter().any(|(&other, &has_local)| {
+                                (has_local || component.is_local_only())
+                                    && !self.before_pairs.contains(&(
+                                        net,
+                                        self.active.min(other).clone(),
+                                        self.active.max(other).clone(),
+                                    ))
+                            })
+                        })
+                    })
+            })
+    }
 }
 
 fn net_display_name(doc: &CoreDocument, net: NetId) -> String {
@@ -317,16 +390,22 @@ pub(super) fn shared_local_ids(doc: &CoreDocument, here: &SheetId, name: &str) -
         .collect();
     doc.sheets
         .iter()
-        .filter(|(id, other)| {
-            *id != here
-                && other
-                    .labels
-                    .values()
-                    .any(|label| label.kind == CoreNetLabelKind::Local && label.name == name)
-        })
+        .filter(|(id, _)| *id != here && local_labels(doc, id).any(|label| label.name == name))
         .flat_map(|(id, _)| saved_local_ids(doc, id.as_str(), name))
         .filter(|id| present.contains(id))
         .collect()
+}
+
+fn local_labels<'a>(
+    doc: &'a CoreDocument,
+    id: &SheetId,
+) -> impl Iterator<Item = &'a crate::core::NetLabel> {
+    let promoted = crate::core::promoted_imported_labels(doc, id);
+    doc.sheets
+        .get(id)
+        .into_iter()
+        .flat_map(|sheet| sheet.labels.values())
+        .filter(move |label| label.kind == CoreNetLabelKind::Local && !promoted.contains(&label.id))
 }
 
 fn labels_existing_join(
@@ -343,9 +422,15 @@ fn new_local_label_on_foreign_named_sheet(
     before: &CoreDocument,
     after: &CoreDocument,
 ) -> Option<(SheetId, String)> {
-    for (sheet_id, sheet) in &after.sheets {
-        for label in sheet.labels.values() {
-            if label.kind != CoreNetLabelKind::Local {
+    for sheet_id in after.sheets.keys() {
+        for label in local_labels(after, sheet_id) {
+            // An existing imported label can lose promotion after its counterpart is edited.
+            if before
+                .sheets
+                .get(sheet_id)
+                .and_then(|sheet| sheet.labels.get(&label.id))
+                .is_some_and(|old| old.kind == CoreNetLabelKind::Local && old.name == label.name)
+            {
                 continue;
             }
             if document_has_local_label_on_sheet(before, &label.name, sheet_id.as_str()) {
@@ -371,31 +456,31 @@ fn new_duplicate_local_label_across_sheets(
     after: &CoreDocument,
 ) -> Option<(SheetId, String)> {
     let mut before_locals = BTreeSet::new();
-    for (sheet_id, sheet) in &before.sheets {
-        for label in sheet.labels.values() {
-            if label.kind == CoreNetLabelKind::Local {
-                before_locals.insert((sheet_id.clone(), label.name.clone()));
-            }
+    for sheet_id in before.sheets.keys() {
+        for label in local_labels(before, sheet_id) {
+            before_locals.insert((sheet_id.clone(), label.name.clone()));
         }
     }
-    for (sheet_id, sheet) in &after.sheets {
-        for label in sheet.labels.values() {
-            if label.kind != CoreNetLabelKind::Local {
+    for sheet_id in after.sheets.keys() {
+        for label in local_labels(after, sheet_id) {
+            // An existing imported label can lose promotion after its counterpart is edited.
+            if before
+                .sheets
+                .get(sheet_id)
+                .and_then(|sheet| sheet.labels.get(&label.id))
+                .is_some_and(|old| old.kind == CoreNetLabelKind::Local && old.name == label.name)
+            {
                 continue;
             }
             let here = (sheet_id.clone(), label.name.clone());
             if before_locals.contains(&here) {
                 continue;
             }
-            for (other_id, other_sheet) in &after.sheets {
+            for other_id in after.sheets.keys() {
                 if other_id == sheet_id {
                     continue;
                 }
-                if other_sheet
-                    .labels
-                    .values()
-                    .any(|l| l.kind == CoreNetLabelKind::Local && l.name == label.name)
-                {
+                if local_labels(after, other_id).any(|l| l.name == label.name) {
                     if labels_existing_join(before, after, sheet_id, &label.name) {
                         continue;
                     }
@@ -416,12 +501,10 @@ pub fn refused_local_join(
     active: &str,
 ) -> Option<String> {
     if after_doc.sheets.len() < 2
-        || !after_doc.sheets.values().any(|sheet| {
-            sheet
-                .labels
-                .values()
-                .any(|label| label.kind == CoreNetLabelKind::Local)
-        })
+        || !after_doc
+            .sheets
+            .keys()
+            .any(|id| local_labels(after_doc, id).next().is_some())
     {
         return None;
     }
@@ -458,15 +541,11 @@ pub(crate) fn document_has_local_label_named(
     name: &str,
     except_sheet: &str,
 ) -> bool {
-    for (sheet_id, sheet) in &doc.sheets {
+    for sheet_id in doc.sheets.keys() {
         if sheet_id.as_str() == except_sheet {
             continue;
         }
-        if sheet
-            .labels
-            .values()
-            .any(|label| label.name == name && label.kind == CoreNetLabelKind::Local)
-        {
+        if local_labels(doc, sheet_id).any(|label| label.name == name) {
             return true;
         }
     }
@@ -478,11 +557,7 @@ pub(crate) fn document_has_local_label_on_sheet(
     name: &str,
     sheet: &str,
 ) -> bool {
-    doc.sheets
-        .iter()
-        .filter(|(sheet_id, _)| sheet_id.as_str() == sheet)
-        .flat_map(|(_, sheet)| sheet.labels.values())
-        .any(|label| label.name == name && label.kind == CoreNetLabelKind::Local)
+    local_labels(doc, &SheetId::new(sheet.to_owned())).any(|label| label.name == name)
 }
 
 fn other_sheet_has_name(doc: &CoreDocument, name: &str, active_sheet: &str) -> bool {
@@ -492,10 +567,7 @@ fn other_sheet_has_name(doc: &CoreDocument, name: &str, active_sheet: &str) -> b
 }
 
 fn other_sheet_exposes_net_name(doc: &CoreDocument, name: &str, except: &str) -> bool {
-    doc.sheets
-        .iter()
-        .filter(|(sheet_id, _)| sheet_id.as_str() != except)
-        .any(|(sheet_id, _)| sheet_exposes_net_name(doc, sheet_id, name))
+    other_sheet_exposing_name(doc, name, except).is_some()
 }
 
 fn saved_local_ids(doc: &CoreDocument, sheet_id: &str, name: &str) -> BTreeSet<NetId> {
@@ -503,10 +575,11 @@ fn saved_local_ids(doc: &CoreDocument, sheet_id: &str, name: &str) -> BTreeSet<N
     let Some(sheet) = doc.sheets.get(&key) else {
         return BTreeSet::new();
     };
-    collect_sheet_components(&key, sheet)
+    collect_sheet_components(doc, &key)
         .into_iter()
         .filter(|c| c.is_local_only() && c.local_names.contains(name))
-        .flat_map(|c| c.net_ids)
+        .flat_map(|c| c.paths)
+        .filter_map(|path| sheet.wire_paths[&path].logical_net)
         .collect()
 }
 
@@ -514,10 +587,8 @@ fn unnamed_local_only_net_on_sheet(doc: &CoreDocument, sheet_id: &str, name: &st
     let Some(sheet) = doc.sheets.get(&SheetId::new(sheet_id.to_string())) else {
         return false;
     };
-    let has_local = sheet
-        .labels
-        .values()
-        .any(|label| label.kind == CoreNetLabelKind::Local && label.name == name);
+    let has_local =
+        local_labels(doc, &SheetId::new(sheet_id.to_owned())).any(|label| label.name == name);
     if !has_local {
         return false;
     }
@@ -631,6 +702,9 @@ mod tests {
         root_sheet.labels.insert(
             LabelId::new(Uuid::new_v4()),
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: LabelId::new(Uuid::new_v4()),
                 name: "SIG".into(),
                 kind: CoreNetLabelKind::Local,
@@ -642,6 +716,9 @@ mod tests {
         b_sheet.labels.insert(
             LabelId::new(Uuid::new_v4()),
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: LabelId::new(Uuid::new_v4()),
                 name: "SIG".into(),
                 kind: CoreNetLabelKind::Local,
@@ -685,6 +762,9 @@ mod tests {
         doc.sheets.get_mut(&b).unwrap().labels.insert(
             LabelId::new(Uuid::new_v4()),
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: LabelId::new(Uuid::new_v4()),
                 name: "SIG".into(),
                 kind: CoreNetLabelKind::Local,
@@ -704,6 +784,9 @@ mod tests {
         root_sheet.labels.insert(
             LabelId::new(Uuid::new_v4()),
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: LabelId::new(Uuid::new_v4()),
                 name: "SIG".into(),
                 kind: CoreNetLabelKind::Global,
@@ -716,6 +799,9 @@ mod tests {
         b_sheet.labels.insert(
             LabelId::new(Uuid::new_v4()),
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: LabelId::new(Uuid::new_v4()),
                 name: "SIG".into(),
                 kind: CoreNetLabelKind::Local,

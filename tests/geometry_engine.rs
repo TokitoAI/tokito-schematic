@@ -1068,6 +1068,9 @@ fn foreign_label_at_coincident_bend_keeps_connectivity() {
         sheet.labels.insert(
             id,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id,
                 name: "REMOTE_BOTTOM".into(),
                 kind: NetLabelKind::Global,
@@ -1147,6 +1150,9 @@ fn legacy_refuses_occupied_bend_with_no_old_paths_to_collect_it() {
         sheet.labels.insert(
             id,
             NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id,
                 name: "UNWIRED_TOP".into(),
                 kind: NetLabelKind::Local,
@@ -1271,6 +1277,9 @@ fn reroute_restores_named_bends_with_new_ids() {
             sheet.labels.insert(
                 id,
                 NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id,
                     name: "TOP".into(),
                     kind: NetLabelKind::Global,
@@ -1365,6 +1374,9 @@ fn ambiguous_name(power: bool) {
             sheet.labels.insert(
                 id,
                 NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id,
                     name: "TOP".into(),
                     kind: NetLabelKind::Global,

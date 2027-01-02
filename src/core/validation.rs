@@ -461,6 +461,9 @@ fn validate_sheet(
     for (id, text) in &sheet.text_items {
         check_id(item_ids, id.0, text.id.0, "text item", errors);
     }
+    for (id, artwork) in &sheet.artwork {
+        check_id(item_ids, id.0, artwork.id.0, "artwork", errors);
+    }
     for (id, bus) in &sheet.buses {
         check_id(item_ids, id.0, bus.id.0, "bus", errors);
     }

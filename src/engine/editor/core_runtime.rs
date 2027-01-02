@@ -713,6 +713,7 @@ impl EditorCore {
                 crate::core::execute(&mut document, Command::Batch(cleanup))?;
             }
         }
+        crate::core::retain_imported_label_scope(base, &mut document);
         Ok(document)
     }
 
@@ -808,7 +809,8 @@ impl EditorCore {
     /// Install `document` as ONE undoable `ReplaceDocument`, over the
     /// pre-staging baseline when a `stage_v2` is pending (the baseline is
     /// swapped back in first, so it is the transaction's true `before`).
-    fn commit_replacement(&mut self, document: CoreDocument) -> Result<(), CoreRuntimeError> {
+    fn commit_replacement(&mut self, mut document: CoreDocument) -> Result<(), CoreRuntimeError> {
+        crate::core::retain_imported_label_scope(&self.document, &mut document);
         if let Some(pre_stage) = self.pre_stage_document.take() {
             self.document = pre_stage;
         }

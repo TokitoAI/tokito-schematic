@@ -1067,8 +1067,8 @@ pub mod erc_fixture {
     }
 
     pub fn collision() -> ApplyResult {
-        // With these stable pad IDs, R1.2 precedes the vacated A12 net in
-        // persistence order, so the first unnamed net also serializes as N$1.
+        // R1.2 is isolated and receives a generated name. The explicit N$1
+        // on the connected pins must be reserved during serialization.
         apply_connector(
             test_connector(&[("A1", "GND", -7.62, 5.08), ("A12", "GND", -7.62, 5.08)]),
             "N$1",
@@ -1155,18 +1155,46 @@ pub mod erc_fixture {
 
     pub fn check_collision(doc: &SchematicDocument) {
         let graph = doc.to_replace_schematic().0;
-        assert_eq!(graph.pins.len(), 4);
-        assert!(
-            graph.pins.iter().all(|p| p.net_name == "N$1"),
-            "{:?}",
-            graph.pins
+        let mut pins: Vec<_> = graph
+            .pins
+            .iter()
+            .map(|p| {
+                (
+                    p.instance_ref.as_str(),
+                    p.pin_name.as_str(),
+                    p.net_name.as_str(),
+                )
+            })
+            .collect();
+        pins.sort_unstable();
+        assert_eq!(
+            pins,
+            [
+                ("J1", "A1", "N$1"),
+                ("J1", "A12", "N$1"),
+                ("R1", "1", "N$1"),
+                ("R1", "2", "N$2"),
+            ]
         );
+
         let mut editor = SchematicEditor::default();
         document::load_document(&mut editor, doc.clone()).unwrap();
-        let id = |key: &str| editor.connectivity_pin_net[&("R1".into(), key.into())];
-        assert_ne!(id("1"), id("2"));
-        assert_eq!(editor.connectivity_net_names[&id("1")], "N$1");
-        assert!(!editor.connectivity_net_names.contains_key(&id("2")));
+        let id = |reference: &str, key: &str| {
+            editor.connectivity_pin_net[&(reference.into(), key.into())]
+        };
+        assert_eq!(id("J1", "A1"), id("R1", "1"));
+        assert_ne!(id("R1", "1"), id("R1", "2"));
+        assert_eq!(editor.connectivity_net_names[&id("R1", "1")], "N$1");
+        assert!(!editor.connectivity_net_names.contains_key(&id("R1", "2")));
+
+        // Live ERC resolves the stacked A12 pad onto the net anchored at A1.
+        let findings = live_erc::collect_erc_violations(&editor);
+        let single_pin_nets: Vec<_> = findings
+            .iter()
+            .filter(|v| v.code == "ERC_SINGLE_PIN_NET")
+            .map(|v| (v.instance_ref.as_deref(), v.pin_name.as_deref()))
+            .collect();
+        assert_eq!(single_pin_nets, [(Some("R1"), Some("2"))]);
     }
 }
 
@@ -1495,6 +1523,9 @@ mod tests {
             symbol_id: Some(symbol.id),
         };
         let label = crate::models::DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::from_u128(7100),
             sheet_id: DEFAULT_SHEET_ID.into(),
             name: "LBL".into(),

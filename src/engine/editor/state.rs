@@ -1334,15 +1334,6 @@ impl SchematicEditor {
         // mode=false) — the two calls are 1:1 today (see the doc comments
         // above), so one flag carries both without a second parameter.
         let undoable = reload_from_core;
-        // Runs BEFORE the no-op check and the export/flush below (tokito#504/
-        // #514 M2 review fix): a power symbol or really-named label that
-        // reached the projection any way other than the interactive
-        // placement/drag path (a loaded document, an AI-generated batch
-        // apply, a directly-constructed scene) still needs its naming act —
-        // and, on a bare pin, its auto-stubbed anchor wire — applied before
-        // THIS commit flushes `wire_segments` to core, or the stub would
-        // never reach core at all.
-        self.sync_naming_acts();
         // A self-committing symbol gesture already published its geometry and
         // re-projected. If nothing has changed since, this commit is a no-op —
         // publishing again would add a spurious second undo step (plan §3: one
@@ -1357,16 +1348,21 @@ impl SchematicEditor {
         // publish below in that case would strand it — permanently
         // un-undoable, since nothing else will ever fold it in. See
         // `EditorCore::has_pending_stage`.
-        if let Some(synced) = self.core_synced_snapshot.clone() {
-            if self.snapshot().content_eq(&synced)
+        if self.core_synced_snapshot.as_ref().is_some_and(|synced| {
+            self.snapshot().content_eq(synced)
+                && self
+                    .wire_segments
+                    .iter()
+                    .zip(&synced.wire_segments)
+                    .all(|(wire, saved)| wire.net_id == saved.net_id)
                 && self.sheets == self.core_synced_sheets
-                && !self.core.has_pending_stage()
-            {
-                self.pending_edit_snapshot = None;
-                self.last_core_error = None;
-                return true;
-            }
+        }) && !self.core.has_pending_stage()
+        {
+            self.pending_edit_snapshot = None;
+            self.last_core_error = None;
+            return true;
         }
+        self.sync_naming_acts();
         let stable_selection = self.stable_selection();
         let mut staged = match self.core.export_v2() {
             Ok(document) => document,
@@ -1849,7 +1845,7 @@ impl SchematicEditor {
         // engine had computed pre-commit against uncommitted geometry; core
         // only knows the last-committed document, so connectivity must be
         // (re)computed AFTER reload, not before.
-        self.refresh_wire_connectivity();
+        self.refresh_wire_connectivity_with_naming(false);
         // Mark the projection as matching the canonical document so an immediate
         // follow-up `commit_projection` (e.g. a batch caller after a
         // self-committing gesture) is a no-op instead of a second transaction.
@@ -2175,6 +2171,7 @@ impl SchematicEditor {
         for label in &cb.net_labels {
             let mut label = label.clone();
             label.id = Uuid::new_v4();
+            label.kicad_global_scope = false;
             label.pos = snap_world_pos(label.pos + nudge);
             self.selected_net_labels.insert(label.id);
             self.selected_net_label = Some(label.id);
@@ -2275,9 +2272,40 @@ impl SchematicEditor {
             return;
         }
         self.pending_zoom_fit = false;
-        let empty_bounds = self.active_sheet_bounds_world();
-        self.viewport
-            .fit_content(view_rect, origin, &self.snapshot(), empty_bounds);
+        let content = super::geometry::content_bounds(&self.snapshot());
+        let artwork = self
+            .active_artwork_bounds_world()
+            .map(|bounds| bounds.expand(super::geometry::FIT_PADDING));
+        let bounds = match (content, artwork) {
+            (Some(content), Some(artwork)) => content.union(artwork),
+            (Some(bounds), None) | (None, Some(bounds)) => bounds,
+            (None, None) => self.active_sheet_bounds_world(),
+        };
+        self.viewport.fit_bounds(view_rect, origin, bounds);
+    }
+
+    /// Drawings and pictures on the active sheet, in id order. They are read
+    /// from the canonical document: no canvas gesture selects or edits them.
+    pub fn active_artwork(&self) -> impl Iterator<Item = &crate::core::SheetArtwork> {
+        self.core
+            .document()
+            .sheets
+            .get(&crate::core::SheetId::new(self.active_sheet_id.clone()))
+            .into_iter()
+            .flat_map(|sheet| sheet.artwork.values())
+    }
+
+    /// World extent of [`Self::active_artwork`]; `None` when none would draw.
+    pub fn active_artwork_bounds_world(&self) -> Option<Rect> {
+        self.active_artwork()
+            .filter_map(|artwork| artwork.shape.bounds())
+            .map(|(x0, y0, x1, y1)| {
+                Rect::from_min_max(
+                    Pos2::new(x0 as f32, y0 as f32),
+                    Pos2::new(x1 as f32, y1 as f32),
+                )
+            })
+            .reduce(Rect::union)
     }
 
     pub fn active_sheet(&self) -> Option<&SheetInfo> {
@@ -2677,6 +2705,9 @@ impl SchematicEditor {
                     &self.wire_segments,
                 );
                 self.net_labels.push(NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id: Uuid::new_v4(),
                     name,
                     pos: world,
@@ -2726,6 +2757,8 @@ impl SchematicEditor {
                     id: Uuid::new_v4(),
                     text: "Note".to_string(),
                     pos: world,
+                    rotation_deg: 0.0,
+                    layout: None,
                 });
                 AnnotationDragTarget::TextItem(self.text_items.len() - 1)
             }
@@ -3734,7 +3767,8 @@ impl SchematicEditor {
         net_id: Uuid,
         name: &str,
         sources: local_join_guard::NamingSources,
-    ) {
+        mut refused: Option<&mut dyn FnMut(&Self) -> bool>,
+    ) -> bool {
         let already_named = self
             .wire_segments
             .iter()
@@ -3749,7 +3783,7 @@ impl SchematicEditor {
                     &self.active_sheet_id,
                 )
             {
-                return;
+                return false;
             }
             let shared = local_join_guard::shared_local_ids(
                 self.core.document(),
@@ -3757,7 +3791,7 @@ impl SchematicEditor {
                 name,
             );
             if shared.len() != 1 || shared.iter().any(|id| id.into_uuid() == net_id) {
-                return;
+                return false;
             }
         }
         let named = local_join_guard::net_id_for_naming_act(
@@ -3768,45 +3802,27 @@ impl SchematicEditor {
             sources,
             || self.net_id_for_name(name),
         );
-        if named == net_id || self.core.document().sheets.len() < 2 {
+        let changes_id = named != net_id;
+        if !changes_id || refused.is_none() {
             for seg in &mut self.wire_segments {
                 if seg.net_id == net_id {
                     seg.net_id = named;
                     seg.net = name.to_string();
                 }
             }
-            return;
+            return changes_id;
         }
-        let mut prior: HashMap<Uuid, (Uuid, String)> = HashMap::new();
-        for seg in &self.wire_segments {
+        let mut prior = HashMap::new();
+        for seg in &mut self.wire_segments {
             if seg.net_id == net_id {
-                prior.insert(seg.id, (seg.net_id, seg.net.clone()));
-            }
-        }
-        for seg in self.wire_segments.iter_mut() {
-            if seg.net_id == net_id {
+                prior.insert(
+                    seg.id,
+                    (seg.net_id, std::mem::replace(&mut seg.net, name.to_owned())),
+                );
                 seg.net_id = named;
-                seg.net = name.to_string();
             }
         }
-        let Some(trial_doc) = self.trial_core_after_projection_wire_ids() else {
-            return;
-        };
-        // An explicit annotation edit must reach the commit guard, which rejects
-        // the whole gesture. Only a rename derived from unchanged annotations
-        // may be skipped while committing an unrelated edit.
-        let before = self.core.document();
-        let annotations_unchanged = trial_doc.sheets.iter().all(|(id, sheet)| {
-            before.sheets.get(id).is_some_and(|old| {
-                old.labels == sheet.labels
-                    && old.power_ports == sheet.power_ports
-                    && old.hierarchical_ports == sheet.hierarchical_ports
-            })
-        });
-        if annotations_unchanged
-            && local_join_guard::refused_local_join(before, &trial_doc, &self.active_sheet_id)
-                .is_some()
-        {
+        if refused.as_mut().is_some_and(|check| check(self)) {
             for seg in self.wire_segments.iter_mut() {
                 if let Some((old_id, old_net)) = prior.get(&seg.id) {
                     seg.net_id = *old_id;
@@ -3814,12 +3830,45 @@ impl SchematicEditor {
                 }
             }
         }
+        changes_id
+    }
+
+    fn naming_trial_refused(&self) -> bool {
+        let Some(trial_doc) = self.trial_core_after_projection_wire_ids() else {
+            return false;
+        };
+        self.naming_annotations_unchanged(&trial_doc)
+            && local_join_guard::refused_local_join(
+                self.core.document(),
+                &trial_doc,
+                &self.active_sheet_id,
+            )
+            .is_some()
+    }
+
+    fn naming_annotations_unchanged(&self, trial: &CoreDocument) -> bool {
+        // The commit guard checks explicit annotation edits as a whole.
+        let before = self.core.document();
+        trial.sheets.iter().all(|(id, sheet)| {
+            before.sheets.get(id).is_some_and(|old| {
+                old.labels == sheet.labels
+                    && old.power_ports == sheet.power_ports
+                    && old.hierarchical_ports == sheet.hierarchical_ports
+            })
+        })
     }
 
     fn trial_core_after_projection_wire_ids(&self) -> Option<CoreDocument> {
+        self.core
+            .trial_v2_after_staged(&self.staged_naming_trial()?)
+    }
+
+    fn staged_naming_trial(&self) -> Option<crate::models::SchematicDocument> {
+        #[cfg(test)]
+        super::core_runtime::whole_document_work::note();
         let mut staged = self.core.export_v2().ok()?;
         super::sheets::flush_projection_to_v2(self, &mut staged, &HashMap::new());
-        self.core.trial_v2_after_staged(&staged)
+        Some(staged)
     }
 
     /// Continuously enforces every currently-placed power symbol's and
@@ -3853,12 +3902,26 @@ impl SchematicEditor {
     /// from every power/label on every single refresh, not just after a
     /// specific user gesture.
     fn sync_naming_acts(&mut self) {
+        let promoted = if self.net_labels.iter().any(|label| label.kicad_global_scope) {
+            self.trial_core_after_projection_wire_ids()
+                .map(|trial| {
+                    crate::core::promoted_imported_labels(
+                        &trial,
+                        &crate::core::SheetId::new(self.active_sheet_id.clone()),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let mut acts: Vec<(Pos2, String, local_join_guard::NamingSources)> = Vec::new();
         for l in &self.net_labels {
             let name = l.name.trim();
             if !name.is_empty() && name != DEFAULT_NET_NAME {
                 let mut sources = local_join_guard::NamingSources::default();
-                sources.add_label(l.kind);
+                sources.add_label(
+                    l.electrical_kind(promoted.contains(&crate::core::LabelId::new(l.id))),
+                );
                 acts.push((l.pos, name.to_string(), sources));
             }
         }
@@ -3890,11 +3953,134 @@ impl SchematicEditor {
             }
         }
 
-        for (net_id, names) in names_by_net {
-            if let Some(winner) = pick_net_display_name(&names) {
+        let renames: Vec<_> = names_by_net
+            .into_iter()
+            .filter_map(|(net_id, names)| {
+                let winner = pick_net_display_name(&names)?;
                 let sources = sources_by_net.get(&net_id).copied().unwrap_or_default();
-                self.rename_net_if_needed(net_id, &winner, sources);
+                Some((net_id, winner, sources))
+            })
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+
+        let multisheet = self.core.document().sheets.len() > 1;
+        let original_wires = multisheet.then(|| self.wire_segments.clone());
+        let mut changes_id = false;
+        for (net_id, winner, sources) in &renames {
+            changes_id |= self.rename_net_if_needed(*net_id, winner, *sources, None);
+        }
+        // Validate the batch once. Replay a refused batch in the same order
+        // so independent names can still apply.
+        if let Some(original_wires) = original_wires {
+            if changes_id {
+                if let Some(trial) = self.trial_core_after_projection_wire_ids() {
+                    if self.naming_annotations_unchanged(&trial)
+                        && local_join_guard::refused_local_join(
+                            self.core.document(),
+                            &trial,
+                            &self.active_sheet_id,
+                        )
+                        .is_some()
+                    {
+                        self.wire_segments = original_wires;
+                        self.replay_naming_acts(renames, &trial);
+                    }
+                }
             }
+        }
+    }
+
+    fn replay_naming_acts(
+        &mut self,
+        renames: Vec<(Uuid, String, local_join_guard::NamingSources)>,
+        batch: &CoreDocument,
+    ) {
+        let staged = self.staged_naming_trial();
+        let baseline = staged
+            .as_ref()
+            .and_then(|staged| self.core.trial_v2_after_staged(staged));
+        let sheet_id = crate::core::SheetId::new(self.active_sheet_id.clone());
+        let indexed = baseline.as_ref().and_then(|baseline| {
+            let imported = self.core.imported_v2(staged.as_ref()?)?;
+            let raw_sheet = imported.sheets.get(&sheet_id)?;
+            let sheet = baseline.sheets.get(&sheet_id)?;
+            let paths = batch.sheets.get(&sheet_id)?;
+            let indices_by_edge: HashMap<_, _> = self
+                .wire_segments
+                .iter()
+                .enumerate()
+                .map(|(index, wire)| (crate::core::WireEdgeId::new(wire.id), index))
+                .collect();
+            if indices_by_edge.len() != self.wire_segments.len()
+                || sheet.wire_paths.len() != self.wire_segments.len()
+                || paths.wire_paths.len() != self.wire_segments.len()
+                || !self.naming_annotations_unchanged(baseline)
+            {
+                return None;
+            }
+
+            // Import assigns one path per segment. Map its first edge before
+            // cleanup, which can simplify edges while preserving the path ID.
+            let mut path_indices = HashMap::new();
+            for (&id, path) in &sheet.wire_paths {
+                let edge = raw_sheet.wire_paths.get(&id)?.edge_order.first()?;
+                let index = *indices_by_edge.get(edge)?;
+                let batch_path = paths.wire_paths.get(&id)?;
+                if path.logical_net
+                    != Some(crate::core::NetId::new(self.wire_segments[index].net_id))
+                    || path.edges != batch_path.edges
+                    || path.edge_order != batch_path.edge_order
+                {
+                    return None;
+                }
+                path_indices.insert(id, index);
+            }
+            if sheet.nodes != paths.nodes {
+                return None;
+            }
+            // All replay candidates use this same geometry. If equality with
+            // saved core could toggle cleanup, use the canonical trial.
+            if let Some(saved) = self.core.document().sheets.get(&sheet_id) {
+                let mut with_saved_ids = raw_sheet.clone();
+                for (&id, path) in &mut with_saved_ids.wire_paths {
+                    path.logical_net = saved.wire_paths.get(&id).and_then(|path| path.logical_net);
+                }
+                if &with_saved_ids == saved
+                    && (!crate::core::infer_junctions(&imported, &sheet_id).is_empty()
+                        || !crate::core::simplify_wire_paths(&imported, &sheet_id).is_empty())
+                {
+                    return None;
+                }
+            }
+            let guard = local_join_guard::NamingJoinTrial::new(
+                self.core.document(),
+                baseline,
+                &self.active_sheet_id,
+            )?;
+            Some((guard, path_indices))
+        });
+
+        let mut refused = |editor: &Self| {
+            if let (Some((guard, indices)), Some(baseline)) = (&indexed, &baseline) {
+                // Both complete imports validated these IDs against the same
+                // item geometry. Any ID absent from both needs a full trial.
+                if editor.wire_segments.iter().all(|wire| {
+                    let id = crate::core::NetId::new(wire.net_id);
+                    baseline.logical_nets.contains_key(&id) || batch.logical_nets.contains_key(&id)
+                }) {
+                    return guard.refused(|path| {
+                        Some(crate::core::NetId::new(
+                            editor.wire_segments[indices[&path]].net_id,
+                        ))
+                    });
+                }
+            }
+            editor.naming_trial_refused()
+        };
+        for (net_id, winner, sources) in renames {
+            self.rename_net_if_needed(net_id, &winner, sources, Some(&mut refused));
         }
     }
 
@@ -4784,9 +4970,11 @@ impl SchematicEditor {
             ));
         }
         for label in &self.net_labels {
-            obstacles.push(lp::LabelObstacle::fixed(lp::label_world_rect(
+            obstacles.push(lp::LabelObstacle::fixed(lp::sized_label_world_rect(
                 &label.name,
                 label.kind,
+                label.shape,
+                label.text_height_nm,
                 label.pos,
                 label.rotation_deg,
             )));
@@ -4903,6 +5091,9 @@ impl SchematicEditor {
                 // connectivity::rebuild). This is what makes the by-name net
                 // actually electrically one net.
                 self.net_labels.push(NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id: Uuid::new_v4(),
                     name: terminal.net.clone(),
                     pos: placement.anchor,
@@ -5742,6 +5933,10 @@ impl SchematicEditor {
     }
 
     pub fn refresh_wire_connectivity(&mut self) {
+        self.refresh_wire_connectivity_with_naming(true);
+    }
+
+    fn refresh_wire_connectivity_with_naming(&mut self, sync_naming: bool) {
         let sheet = crate::core::SheetId::new(self.active_sheet_id.clone());
         let core_document = self.core.document();
         let connectivity = self.core.connectivity();
@@ -5762,7 +5957,9 @@ impl SchematicEditor {
         // any rename `sync_naming_acts` just applied. This display-level
         // correction becomes real (core-committed) on the next
         // `commit_projection` (tokito#504/#514 M2 review fix).
-        self.sync_naming_acts();
+        if sync_naming {
+            self.sync_naming_acts();
+        }
         super::live_erc::refresh_live_erc_markers(self);
     }
 
@@ -6642,6 +6839,7 @@ struct TerminalSeparator<'a> {
     /// electrical check ran on, rather than a re-route that merely ought to
     /// match.
     accepted: Vec<Vec<WireSegment>>,
+    accepted_flags: Vec<(Uuid, Rect)>,
     fixed_obstacles: Vec<crate::core::Rect>,
     route_bounds: crate::core::Rect,
 }
@@ -6657,6 +6855,7 @@ impl<'a> TerminalSeparator<'a> {
             obstacles: None,
             departure_blocked: None,
             accepted: Vec::new(),
+            accepted_flags: Vec::new(),
             fixed_obstacles: editor.generated_fixed_obstacles(),
             route_bounds: editor.generated_route_bounds(),
         }
@@ -6716,9 +6915,19 @@ impl<'a> TerminalSeparator<'a> {
 
 impl lp::TerminalSeparation for TerminalSeparator<'_> {
     fn is_separated(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) -> bool {
+        self.candidate_crossings(idx, anchor, rotation_deg)
+            .is_some()
+    }
+
+    fn candidate_crossings(
+        &mut self,
+        idx: usize,
+        anchor: Pos2,
+        rotation_deg: f32,
+    ) -> Option<usize> {
         let direct = anchor.distance(self.terminals[idx].origin) <= 0.5;
         if !direct && self.departure_is_blocked(idx) {
-            return false;
+            return None;
         }
         let segments = if direct {
             Vec::new()
@@ -6727,32 +6936,51 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         };
         let terminal = &self.terminals[idx];
         if segments.is_empty() && !direct {
-            return false;
+            return None;
         }
         if self
             .planner()
             .touches_foreign_copper(&segments, terminal.net_id, &terminal.own_pins)
         {
-            return false;
+            return None;
         }
         // The flag itself must also clear other nets' copper. The solver's
         // obstacle set carries those wires too, but as a *soft* conflict a
         // forced placement is allowed to accept; a flag sitting on foreign
         // copper reads as a connection that is not there, so here it is hard.
+        // Clear the routed lead against flags already seated on other nets.
+        if self.accepted_flags.iter().any(|(net_id, flag)| {
+            *net_id != terminal.net_id
+                && segments
+                    .iter()
+                    .any(|seg| flag.intersects(lp::wire_world_rect(seg)))
+        }) {
+            return None;
+        }
         let flag = lp::terminal_world_rect(
             &terminal.net,
             terminal_label_shape(terminal),
             anchor,
             rotation_deg,
         );
-        let separated = !self
-            .wire_segments
-            .iter()
-            .any(|seg| seg.net_id != terminal.net_id && flag.intersects(lp::wire_world_rect(seg)));
-        separated
+        let mut crossings = 0;
+        for existing in &self.wire_segments {
+            if existing.net_id == terminal.net_id {
+                continue;
+            }
+            if flag.intersects(lp::wire_world_rect(existing)) {
+                return None;
+            }
+            let copper = Rect::from_two_pos(existing.start, existing.end);
+            crossings += segments
+                .iter()
+                .filter(|seg| copper.intersects(Rect::from_two_pos(seg.start, seg.end)))
+                .count();
+        }
+        Some(crossings)
     }
 
-    fn accept(&mut self, idx: usize, anchor: Pos2, _rotation_deg: f32) {
+    fn accept(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) {
         let segments = if anchor.distance(self.terminals[idx].origin) <= 0.5 {
             Vec::new()
         } else {
@@ -6760,6 +6988,16 @@ impl lp::TerminalSeparation for TerminalSeparator<'_> {
         };
         self.wire_segments.extend(segments.iter().cloned());
         self.accepted.push(segments);
+        let terminal = &self.terminals[idx];
+        self.accepted_flags.push((
+            terminal.net_id,
+            lp::terminal_world_rect(
+                &terminal.net,
+                terminal_label_shape(terminal),
+                anchor,
+                rotation_deg,
+            ),
+        ));
         // The sheet just grew, so every cached obstacle set is stale.
         self.obstacles = None;
         self.departure_blocked = None;
@@ -6952,6 +7190,9 @@ mod tests {
                     });
                 } else {
                     editor.net_labels.push(NetLabel {
+                        kicad_global_scope: false,
+                        text_height_nm: None,
+                        shape: None,
                         id: Uuid::new_v4(),
                         name: "SHARED".into(),
                         pos,
@@ -7008,6 +7249,9 @@ mod tests {
                         });
                     } else {
                         editor.net_labels.push(NetLabel {
+                            kicad_global_scope: false,
+                            text_height_nm: None,
+                            shape: None,
                             id: Uuid::new_v4(),
                             name: "GND".into(),
                             pos: pin,
@@ -7025,8 +7269,16 @@ mod tests {
                     // A pure '+' crossing is isolated by the core contract;
                     // an endpoint/T contact is not. Check electrical contact,
                     // and retain the foreign-net identity assertion below.
-                    assert!(crate::layout::dist_point_to_segment_px(prepared.end, barrier - perpendicular, barrier + perpendicular) > 0.5,
-                        "before commit, power={power}, direction={direction:?}, gap={gap}: {:?} -> {:?}", prepared.start, prepared.end);
+                    assert!(
+                        crate::layout::dist_point_to_segment_px(
+                            prepared.end,
+                            barrier - perpendicular,
+                            barrier + perpendicular
+                        ) > 0.5,
+                        "before commit, power={power}, direction={direction:?}, gap={gap}: {:?} -> {:?}",
+                        prepared.start,
+                        prepared.end
+                    );
                     assert!(editor.commit_projection(), "{:?}", editor.last_core_error());
                     let net = editor.connectivity_pin_net[&("U1".into(), "1".into())];
                     assert_eq!(editor.connectivity_net_names[&net], "GND");
@@ -7968,6 +8220,9 @@ mod tests {
             "N",
         ));
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "N".into(),
             pos: Pos2::new(80.0, 0.0),
@@ -7990,6 +8245,8 @@ mod tests {
             id: Uuid::new_v4(),
             text: "note".into(),
             pos: Pos2::new(200.0, 0.0),
+            rotation_deg: 0.0,
+            layout: None,
         });
         editor.bus_paths.push(BusPathProj {
             id: Uuid::new_v4(),
@@ -8054,6 +8311,9 @@ mod tests {
             "N",
         ));
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "N".into(),
             pos: Pos2::new(80.0, 0.0),
@@ -8152,6 +8412,9 @@ mod tests {
 
         editor.clear_selection();
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: true,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "N".into(),
             pos: Pos2::new(80.0, 0.0),
@@ -8165,6 +8428,8 @@ mod tests {
         assert!(editor.copy_selection());
         assert_eq!(editor.paste_clipboard(), 1);
         assert_eq!(editor.selected_net_label, Some(editor.net_labels[1].id));
+        assert!(editor.net_labels[0].kicad_global_scope);
+        assert!(!editor.net_labels[1].kicad_global_scope);
     }
 
     #[test]
@@ -8179,6 +8444,9 @@ mod tests {
             "N",
         ));
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "N".into(),
             pos: Pos2::new(80.0, 0.0),
@@ -8201,6 +8469,8 @@ mod tests {
             id: Uuid::new_v4(),
             text: "note".into(),
             pos: Pos2::new(200.0, 0.0),
+            rotation_deg: 0.0,
+            layout: None,
         });
         let bus = Uuid::new_v4();
         editor.bus_paths.push(BusPathProj {
@@ -8949,6 +9219,9 @@ mod tests {
             .wire_segments
             .push(WireSegment::new(Pos2::ZERO, old_label, "N"));
         editor.net_labels.push(NetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             name: "N".into(),
             pos: old_label,
@@ -9354,6 +9627,9 @@ mod tests {
         let mut editor = SchematicEditor::default();
         for (name, x) in [("A", 0.0), ("B", 40.0)] {
             editor.net_labels.push(NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 name: name.into(),
                 pos: Pos2::new(x, 0.0),
@@ -10317,6 +10593,86 @@ mod tests {
         }
 
         #[test]
+        fn clean_multisheet_save_skips_naming_trials() {
+            use crate::engine::editor::core_runtime::whole_document_work;
+
+            let mut editor = sheet_a_local_sig();
+            add_sheet_b(&mut editor);
+            let document = editor.core.export_v2().unwrap();
+            let mut editor = reopened(&document, DEFAULT_SHEET_ID);
+            assert_eq!(editor.core.document().sheets.len(), 2);
+            assert_eq!(editor.net_labels.len(), 1);
+            let before = editor.core.document().clone();
+            let work = whole_document_work::count();
+
+            assert!(editor.commit_projection());
+            assert_eq!(whole_document_work::count(), work);
+            assert_eq!(editor.core.document().sheets, before.sheets);
+            assert_eq!(editor.core.document().logical_nets, before.logical_nets);
+        }
+
+        #[test]
+        fn clean_save_after_sheet_navigation_skips_projection_staging() {
+            use crate::engine::editor::core_runtime::whole_document_work;
+
+            let mut editor = sheet_a_local_sig();
+            add_sheet_b(&mut editor);
+            navigate(&mut editor, DEFAULT_SHEET_ID);
+            assert_eq!(editor.net_labels.len(), 1);
+            let work = whole_document_work::count();
+            let epoch = editor.core.edit_epoch();
+
+            assert!(editor.commit_projection());
+            assert_eq!(whole_document_work::count(), work);
+            assert_eq!(editor.core.edit_epoch(), epoch);
+        }
+
+        #[test]
+        fn refused_naming_batch_replays_independent_renames_with_one_staging_pass() {
+            use crate::engine::editor::core_runtime::whole_document_work;
+
+            let mut editor = sheet_a_local_sig();
+            add_sheet_b(&mut editor);
+            wire_pair(&mut editor, "U3", "U4", DEFAULT_NET_NAME);
+            let blocked = editor.wire_segments[0].net_id;
+            let mut independent = editor.wire_segments[0].clone();
+            independent.id = Uuid::new_v4();
+            independent.net_id = Uuid::new_v4();
+            independent.start += Vec2::new(0.0, GRID_PX * 8.0);
+            independent.end += Vec2::new(0.0, GRID_PX * 8.0);
+            independent.start_pin = None;
+            independent.end_pin = None;
+            editor.wire_segments.push(independent.clone());
+
+            let mut sources = local_join_guard::NamingSources::default();
+            sources.add_power();
+            let renames = vec![
+                (blocked, "SIG".to_owned(), sources),
+                (independent.net_id, "SAFE".to_owned(), sources),
+            ];
+            let original = editor.wire_segments.clone();
+            for (net, name, sources) in &renames {
+                assert!(editor.rename_net_if_needed(*net, name, *sources, None));
+            }
+            let batch = editor.trial_core_after_projection_wire_ids().unwrap();
+            assert!(
+                local_join_guard::refused_local_join(editor.core.document(), &batch, "b",)
+                    .is_some()
+            );
+            let safe_id = editor.wire_segments.last().unwrap().net_id;
+
+            editor.wire_segments = original;
+            let work = whole_document_work::count();
+            editor.replay_naming_acts(renames, &batch);
+            assert_eq!(whole_document_work::count() - work, 1);
+            assert_eq!(editor.wire_segments[0].net_id, blocked);
+            let safe = editor.wire_segments.last().unwrap();
+            assert_eq!(safe.id, independent.id);
+            assert_eq!(safe.net_id, safe_id);
+            assert_eq!(safe.net, "SAFE");
+        }
+
+        #[test]
         fn second_local_sig_on_another_sheet_is_refused() {
             let mut editor = sheet_a_local_sig();
             add_sheet_b(&mut editor);
@@ -10556,6 +10912,9 @@ mod tests {
             let b_net = local_join_guard::local_net_id("b", "SIG");
             use crate::models::{DocumentNetLabel, DocumentPoint, PinOrientation};
             document.net_labels.push(DocumentNetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 sheet_id: "b".into(),
                 name: "SIG".into(),
@@ -10606,6 +10965,9 @@ mod tests {
             let b_id = Uuid::new_v4();
             use crate::models::{DocumentNetLabel, DocumentPoint, PinOrientation};
             document.net_labels.push(DocumentNetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                shape: None,
                 id: Uuid::new_v4(),
                 sheet_id: "b".into(),
                 name: "SIG".into(),
@@ -10829,10 +11191,11 @@ mod tests {
             );
             assert!(editor.commit_projection(), "{:?}", editor.last_core_error());
             let extended = editor.core.export_v2().unwrap();
-            assert!(extended
-                .wire_segments
-                .iter()
-                .all(|w| w.net_id == Some(shared)),
+            assert!(
+                extended
+                    .wire_segments
+                    .iter()
+                    .all(|w| w.net_id == Some(shared)),
                 "bare SIG segments must adopt the legacy shared id, not stall in rename_net_if_needed"
             );
         }

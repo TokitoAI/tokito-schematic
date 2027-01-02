@@ -42,6 +42,8 @@ pub struct SchematicDocument {
     pub no_connects: Vec<DocumentNoConnect>,
     #[serde(default)]
     pub text_items: Vec<DocumentTextItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artwork: Vec<DocumentArtwork>,
     #[serde(default)]
     pub buses: Vec<DocumentBusSegment>,
     /// P5 buses: real routed buses carrying member semantics (`BusName`).
@@ -225,8 +227,18 @@ pub struct DocumentJunction {
     pub position: DocumentPoint,
 }
 
+pub use crate::core::GlobalLabelShape;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentNetLabel {
+    /// A KiCad local label that shares the electrical scope of a global label.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kicad_global_scope: bool,
+    /// Authored glyph height in nanometres. Absent labels keep the default size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height_nm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<GlobalLabelShape>,
     pub id: Uuid,
     pub sheet_id: String,
     pub name: String,
@@ -264,13 +276,29 @@ pub struct DocumentNoConnect {
     pub position: DocumentPoint,
 }
 
+pub use crate::core::{
+    ArtColor, ArtFill, ArtImage, ArtLineStyle, ArtPoint, ArtPolyline, ArtStroke, ArtworkShape,
+};
+pub use crate::core::{TextHAlign, TextLayout, TextVAlign};
+
+/// A drawing or picture on a sheet, with no electrical meaning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentArtwork {
+    pub id: Uuid,
+    pub sheet_id: String,
+    pub shape: ArtworkShape,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentTextItem {
     pub id: Uuid,
     pub sheet_id: String,
     pub text: String,
     pub position: DocumentPoint,
+    /// Clockwise degrees.
     pub rotation: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TextLayout>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,7 +485,7 @@ pub struct DocumentDiagnostic {
     pub message: String,
 }
 
-/// One uniquely named stack. The original members let a sheet projection
+/// One resolved stack. The original members let a sheet projection
 /// locate the target even when its derived net IDs differ from the document.
 pub struct StackedPinAssignment {
     pub target: core::NetId,
@@ -505,6 +533,7 @@ impl SchematicDocument {
             power_symbols: vec![],
             no_connects: vec![],
             text_items: vec![],
+            artwork: vec![],
             buses: vec![],
             bus_paths: vec![],
             bus_entries: vec![],
@@ -606,6 +635,9 @@ impl SchematicDocument {
             }
             if points.len() == 1 {
                 doc.net_labels.push(DocumentNetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id: Uuid::new_v4(),
                     sheet_id: DEFAULT_SHEET_ID.to_string(),
                     name: net_name,
@@ -625,12 +657,24 @@ impl SchematicDocument {
         snapshot: &mut core::ConnectivitySnapshot,
         excluded: &BTreeSet<core::PinIdentity>,
     ) -> Vec<DocumentDiagnostic> {
-        let (assignments, diagnostics) =
-            self.stack_assignments(snapshot, |_, _, pin| excluded.contains(pin));
+        let no_connect_sites = self
+            .no_connects
+            .iter()
+            .map(|marker| (marker.sheet_id.as_str(), point_key(marker.position)))
+            .collect();
+        let (assignments, diagnostics) = self.stack_assignments(
+            snapshot,
+            Some(&no_connect_sites),
+            false,
+            |_, pin, identity| {
+                pin.electrical_type == ElectricalPinType::NoConnect || excluded.contains(identity)
+            },
+        );
         for assignment in assignments {
             for (pin, previous) in assignment.changes {
-                if let Some(group) = previous.and_then(|id| snapshot.nets.get_mut(&id)) {
-                    group.pins.remove(&pin);
+                if let Some(previous) = previous {
+                    // Only isolated pin nets are reassigned.
+                    snapshot.nets.remove(&previous);
                 }
                 snapshot.pin_nets.insert(pin.clone(), assignment.target);
                 if let Some(group) = snapshot.nets.get_mut(&assignment.target) {
@@ -668,12 +712,44 @@ impl SchematicDocument {
         marked
     }
 
+    pub(crate) fn extend_erc_marked_pins(
+        &self,
+        snapshot: &core::ConnectivitySnapshot,
+        marked: &mut HashSet<(String, String)>,
+    ) {
+        if self.no_connects.is_empty() {
+            return;
+        }
+        let sites = self
+            .no_connects
+            .iter()
+            .map(|marker| (marker.sheet_id.as_str(), point_key(marker.position)))
+            .collect();
+        let (stacks, _) = self.stack_assignments(snapshot, Some(&sites), true, |_, pin, _| {
+            pin.electrical_type == ElectricalPinType::NoConnect
+        });
+        let references: HashMap<_, _> = self
+            .symbols
+            .iter()
+            .map(|symbol| (core::SymbolId::new(symbol.id), &symbol.ref_des))
+            .collect();
+        for stack in stacks {
+            for pin in stack
+                .members
+                .into_iter()
+                .chain(stack.changes.into_iter().map(|(pin, _)| pin))
+            {
+                marked.insert((references[&pin.symbol].clone(), pin.key.0));
+            }
+        }
+    }
+
     pub fn erc_stack_assignments(
         &self,
         snapshot: &core::ConnectivitySnapshot,
         marked: &HashSet<(String, String)>,
     ) -> Vec<StackedPinAssignment> {
-        self.stack_assignments(snapshot, |symbol, pin, identity| {
+        self.stack_assignments(snapshot, None, false, |symbol, pin, identity| {
             pin.electrical_type == ElectricalPinType::NoConnect
                 || (!marked.is_empty()
                     && marked.contains(&(symbol.ref_des.clone(), identity.key.0.clone())))
@@ -684,12 +760,14 @@ impl SchematicDocument {
     fn stack_assignments(
         &self,
         snapshot: &core::ConnectivitySnapshot,
+        no_connect_sites: Option<&BTreeSet<(&str, PointKey)>>,
+        isolated_only: bool,
         excluded: impl Fn(&DocumentSymbol, &DocumentPin, &core::PinIdentity) -> bool,
     ) -> (Vec<StackedPinAssignment>, Vec<DocumentDiagnostic>) {
         let mut assignments = Vec::new();
         let mut diagnostics = Vec::new();
         for symbol in &self.symbols {
-            let mut groups = BTreeMap::<(u64, u64, String), Vec<core::PinIdentity>>::new();
+            let mut groups = BTreeMap::<(PointKey, String), Vec<core::PinIdentity>>::new();
             for pin in &symbol.pins {
                 let Some(key) = pin.key.as_deref().or(pin.number.as_deref()) else {
                     continue;
@@ -699,58 +777,77 @@ impl SchematicDocument {
                     symbol: core::SymbolId::new(symbol.id),
                     key: core::PinKey(key.into()),
                 };
-                if name.is_empty() || excluded(symbol, pin, &identity) {
+                if excluded(symbol, pin, &identity) {
                     continue;
                 }
-                let position = symbol.absolute_pin_position(pin);
-                groups
-                    .entry((position.x.to_bits(), position.y.to_bits(), name))
-                    .or_default()
-                    .push(identity);
+                let site = point_key(symbol.absolute_pin_position(pin));
+                if (isolated_only || name.is_empty())
+                    && !no_connect_sites
+                        .is_some_and(|sites| sites.contains(&(symbol.sheet_id.as_str(), site)))
+                {
+                    continue;
+                }
+                // KiCad import uses "~" to identify an explicit unnamed stack.
+                groups.entry((site, name)).or_default().push(identity);
             }
-            for ((_, _, name), pins) in groups {
+            for ((site, name), pins) in groups {
                 if pins.len() < 2 {
                     continue;
                 }
-                let named: BTreeSet<_> = pins
+                let nets: BTreeSet<_> = pins
                     .iter()
-                    .filter_map(|pin| {
-                        let net = *snapshot.pin_nets.get(pin)?;
-                        snapshot.nets[&net].name.as_ref()?;
-                        Some(net)
-                    })
+                    .filter_map(|pin| snapshot.pin_nets.get(pin).copied())
                     .collect();
-                if named.len() > 1 {
+                let mut connected = nets.iter().copied().filter(|id| {
+                    let net = &snapshot.nets[id];
+                    net.name.is_some()
+                        || net.pins.len() != 1
+                        || !net.paths.is_empty()
+                        || !net.logical_members.is_empty()
+                        || !net.sheet_pins.is_empty()
+                        || !net.ports.is_empty()
+                        || !net.bus_entries.is_empty()
+                });
+                let connected_target = connected.next();
+                // Blank names only identify a stack at an unwired NC site.
+                if connected_target.is_some() && (isolated_only || name.is_empty()) {
+                    continue;
+                }
+                if connected.next().is_some() {
                     diagnostics.push(DocumentDiagnostic {
                         code: "DOC_CONFLICTING_STACKED_PIN_NETS",
                         message: format!(
-                            "Stacked pins {} ({name}) have conflicting named nets",
+                            "Stacked pins {} ({name}) have conflicting nets",
                             symbol.ref_des
                         ),
                     });
                     continue;
                 }
-                if let Some(&target) = named.first() {
-                    let (members, changed): (Vec<_>, Vec<_>) = pins
-                        .into_iter()
-                        .partition(|pin| snapshot.pin_nets.get(pin) == Some(&target));
-                    if !changed.is_empty() {
-                        assignments.push(StackedPinAssignment {
-                            target,
-                            name: snapshot.nets[&target]
-                                .name
-                                .clone()
-                                .expect("named stack member"),
-                            members,
-                            changes: changed
-                                .into_iter()
-                                .map(|pin| {
-                                    let previous = snapshot.pin_nets.get(&pin).copied();
-                                    (pin, previous)
-                                })
-                                .collect(),
-                        });
-                    }
+                let marked = no_connect_sites
+                    .is_some_and(|sites| sites.contains(&(symbol.sheet_id.as_str(), site)));
+                let Some(target) = connected_target.or_else(|| {
+                    // Preserve a stack of otherwise isolated pads at one explicit NC point.
+                    nets.first().copied().filter(|_| marked)
+                }) else {
+                    continue;
+                };
+                let target_name = snapshot.nets[&target].name.as_deref();
+                let (members, changed): (Vec<_>, Vec<_>) = pins
+                    .into_iter()
+                    .partition(|pin| snapshot.pin_nets.get(pin) == Some(&target));
+                if !changed.is_empty() {
+                    assignments.push(StackedPinAssignment {
+                        target,
+                        name: target_name.unwrap_or_default().to_owned(),
+                        members,
+                        changes: changed
+                            .into_iter()
+                            .map(|pin| {
+                                let previous = snapshot.pin_nets.get(&pin).copied();
+                                (pin, previous)
+                            })
+                            .collect(),
+                    });
                 }
             }
         }
@@ -841,13 +938,51 @@ impl SchematicDocument {
                 (!name.is_empty()).then(|| name.to_string())
             }))
             .collect();
-        let mut unnamed_idx = 1usize;
+        // Reserve every explicit name first: a later net may already own an N$k.
+        let mut reserved: HashSet<String> = net_set
+            .iter()
+            .map(String::as_str)
+            .chain(snapshot.nets.values().filter_map(|net| net.name.as_deref()))
+            .map(|name| name.trim().to_ascii_uppercase())
+            .collect();
+        // Each resolved group needs its own storage name. Give the bare name
+        // to a global or power net first, with stable net ID order as the tie-breaker.
+        let mut bare_names = BTreeMap::new();
         for net in snapshot.nets.values() {
-            let net_name = net.name.clone().unwrap_or_else(|| {
-                let name = format!("N${unnamed_idx}");
-                unnamed_idx += 1;
-                name
-            });
+            if let Some(name) = normalized_net_name(net.name.as_deref()) {
+                let is_local = !matches!(
+                    net.name_source,
+                    Some(core::NameSource::Global | core::NameSource::Power)
+                );
+                let candidate = (is_local, net.id);
+                let owner = bare_names.entry(name).or_insert(candidate);
+                *owner = (*owner).min(candidate);
+            }
+        }
+
+        let mut unnamed_idx = 1usize;
+        let mut suffixes = BTreeMap::new();
+        for net in snapshot.nets.values() {
+            let net_name = match normalized_net_name(net.name.as_deref()) {
+                Some(name) if bare_names[&name].1 == net.id => name,
+                Some(name) => {
+                    let suffix = suffixes.entry(name.clone()).or_insert(2usize);
+                    loop {
+                        let key = format!("{name}~{suffix}");
+                        *suffix += 1;
+                        if reserved.insert(key.to_ascii_uppercase()) {
+                            break key;
+                        }
+                    }
+                }
+                None => loop {
+                    let name = format!("N${unnamed_idx}");
+                    unnamed_idx += 1;
+                    if reserved.insert(name.clone()) {
+                        break name;
+                    }
+                },
+            };
             net_set.insert(net_name.clone());
             for identity in &net.pins {
                 if excluded_pins.contains(identity) {
@@ -979,7 +1114,7 @@ fn point_key_xy(x: f64, y: f64) -> PointKey {
     )
 }
 
-fn point_key(point: DocumentPoint) -> PointKey {
+pub(crate) fn point_key(point: DocumentPoint) -> PointKey {
     point_key_xy(point.x, point.y)
 }
 
@@ -1212,6 +1347,154 @@ mod tests {
     }
 
     #[test]
+    fn stacked_pads_follow_one_unnamed_wire_but_preserve_independent_wires() {
+        assert_stacked_pads_follow_one_unnamed_wire("SHIELD", true);
+        assert_stacked_pads_follow_one_unnamed_wire("~", true);
+        assert_stacked_pads_follow_one_unnamed_wire("", false);
+    }
+
+    fn assert_stacked_pads_follow_one_unnamed_wire(name: &str, explicit_stack: bool) {
+        let mut doc = two_pin_doc();
+        let symbol = &mut doc.symbols[0];
+        symbol.pins[0].name = name.into();
+        symbol.pins[1].name = name.into();
+        symbol.pins[1].offset = symbol.pins[0].offset;
+        let position = symbol.absolute_pin_position(&symbol.pins[0]);
+        let first_wire = DocumentWireSegment {
+            start_hier: None,
+            end_hier: None,
+            id: Uuid::new_v4(),
+            sheet_id: DEFAULT_SHEET_ID.into(),
+            start: position,
+            end: DocumentPoint {
+                x: position.x - 40.0,
+                y: position.y,
+            },
+            net_name: None,
+            net_id: None,
+            start_pin: Some(DocumentPinAnchor {
+                ref_des: symbol.ref_des.clone(),
+                pin_name: "1".into(),
+                symbol_id: Some(symbol.id),
+            }),
+            end_pin: None,
+        };
+        doc.wire_segments.push(first_wire.clone());
+        let pad_nets = |replace: ReplaceSchematic| {
+            replace
+                .pins
+                .into_iter()
+                .filter(|pin| pin.instance_ref == "R1")
+                .map(|pin| (pin.pin_name, pin.net_name))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let (replace, diagnostics) = doc.to_replace_schematic();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let nets = pad_nets(replace);
+        assert_eq!(nets["1"] == nets["2"], explicit_stack, "{name:?}");
+
+        let mut second_wire = first_wire;
+        second_wire.id = Uuid::new_v4();
+        second_wire.end = DocumentPoint {
+            x: position.x,
+            y: position.y + 40.0,
+        };
+        second_wire.start_pin.as_mut().unwrap().pin_name = "2".into();
+        doc.wire_segments.push(second_wire);
+        if name.is_empty() {
+            doc.no_connects.push(DocumentNoConnect {
+                id: Uuid::new_v4(),
+                sheet_id: DEFAULT_SHEET_ID.into(),
+                position,
+            });
+        }
+        let (replace, diagnostics) = doc.to_replace_schematic();
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "DOC_CONFLICTING_STACKED_PIN_NETS"),
+            explicit_stack,
+            "{name:?}"
+        );
+        let nets = pad_nets(replace);
+        assert_ne!(nets["1"], nets["2"]);
+    }
+
+    #[test]
+    fn unnamed_nets_skip_explicit_generated_style_names() {
+        let mut doc = two_pin_doc();
+        let position = doc.symbols[1].absolute_pin_position(&doc.symbols[1].pins[1]);
+        doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
+            id: Uuid::new_v4(),
+            sheet_id: DEFAULT_SHEET_ID.to_string(),
+            name: "N$1".into(),
+            kind: NetLabelKind::Local,
+            position,
+            orientation: PinOrientation::Right,
+            anchor: None,
+        });
+        let (replace, _) = doc.to_replace_schematic();
+        let owners: Vec<_> = replace
+            .pins
+            .iter()
+            .filter(|pin| pin.net_name == "N$1")
+            .map(|pin| (pin.instance_ref.as_str(), pin.pin_name.as_str()))
+            .collect();
+        assert_eq!(owners, [("C1", "2")]);
+        let distinct: BTreeSet<_> = replace.pins.iter().map(|pin| &pin.net_name).collect();
+        assert_eq!(distinct.len(), 4);
+    }
+
+    #[test]
+    fn no_connect_stacks_group_only_matching_pads_at_each_marked_point() {
+        let mut doc = two_pin_doc();
+        let symbol = &mut doc.symbols[0];
+        let left = symbol.pins[0].offset;
+        let right = symbol.pins[1].offset;
+        symbol.pins = generic_pins((1..=6).map(|number| number.to_string()).collect());
+        for (index, pin) in symbol.pins.iter_mut().enumerate() {
+            pin.name = if index == 4 {
+                "OTHER".into()
+            } else {
+                String::new()
+            };
+            pin.offset = match index {
+                0 | 1 | 4 => left,
+                2 | 3 => right,
+                _ => DocumentPoint {
+                    x: right.x,
+                    y: right.y + 1.0,
+                },
+            };
+        }
+        for index in [0, 2] {
+            let mut position = symbol.absolute_pin_position(&symbol.pins[index]);
+            position.x += 0.125;
+            doc.no_connects.push(DocumentNoConnect {
+                id: Uuid::new_v4(),
+                sheet_id: DEFAULT_SHEET_ID.into(),
+                position,
+            });
+        }
+        let (replace, diagnostics) = doc.to_replace_schematic();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let nets: BTreeMap<_, _> = replace
+            .pins
+            .iter()
+            .filter(|pin| pin.instance_ref == "R1")
+            .map(|pin| (pin.pin_name.as_str(), pin.net_name.as_str()))
+            .collect();
+        assert_eq!(nets["1"], nets["2"]);
+        assert_eq!(nets["3"], nets["4"]);
+        assert_ne!(nets["1"], nets["3"]);
+        assert_ne!(nets["1"], nets["5"]);
+        assert_ne!(nets["3"], nets["6"]);
+    }
+
+    #[test]
     fn derives_replace_schematic_from_pin_geometry_and_label() {
         let mut doc = two_pin_doc();
         let r1_pin2 = doc.symbols[0].absolute_pin_position(&doc.symbols[0].pins[1]);
@@ -1229,6 +1512,9 @@ mod tests {
             end_pin: None,
         });
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: DEFAULT_SHEET_ID.to_string(),
             name: "SENSE".to_string(),
@@ -1312,6 +1598,9 @@ mod tests {
             end_pin: None,
         });
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: DEFAULT_SHEET_ID.to_string(),
             name: "MID_NET".to_string(),
@@ -1333,8 +1622,7 @@ mod tests {
             .any(|p| { p.instance_ref == "C1" && p.pin_name == "1" && p.net_name == "MID_NET" }));
     }
 
-    #[test]
-    fn global_net_labels_connect_across_sheets() {
+    fn two_sheet_gnd_document() -> SchematicDocument {
         let mut doc = SchematicDocument::empty();
         doc.sheets.push(SchematicSheet {
             id: "S2".into(),
@@ -1378,6 +1666,9 @@ mod tests {
         let r1_pin = doc.symbols[0].absolute_pin_position(&doc.symbols[0].pins[0]);
         let r2_pin = doc.symbols[1].absolute_pin_position(&doc.symbols[1].pins[0]);
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: DEFAULT_SHEET_ID.to_string(),
             name: "GND".into(),
@@ -1387,6 +1678,9 @@ mod tests {
             anchor: None,
         });
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: Uuid::new_v4(),
             sheet_id: "S2".into(),
             name: "GND".into(),
@@ -1396,6 +1690,12 @@ mod tests {
             anchor: None,
         });
 
+        doc
+    }
+
+    #[test]
+    fn global_net_labels_connect_across_sheets() {
+        let doc = two_sheet_gnd_document();
         let (replace, _) = doc.to_replace_schematic();
         let gnd_pins: Vec<_> = replace
             .pins
@@ -1410,6 +1710,41 @@ mod tests {
             gnd_pins.iter().any(|p| p.instance_ref == "R2"),
             "R2 on sheet 2 should share global GND"
         );
+    }
+
+    #[test]
+    fn repeated_display_names_keep_distinct_storage_nets() {
+        let mut doc = two_sheet_gnd_document();
+        doc.net_labels[1].kind = NetLabelKind::Local;
+        let mut explicit = doc.net_labels[1].clone();
+        explicit.id = Uuid::new_v4();
+        explicit.name = "GND~2".into();
+        explicit.position = doc.symbols[1].absolute_pin_position(&doc.symbols[1].pins[1]);
+        doc.net_labels.push(explicit);
+
+        let projected_keys = |doc: &SchematicDocument| {
+            doc.to_replace_schematic()
+                .0
+                .pins
+                .into_iter()
+                .map(|pin| ((pin.instance_ref, pin.pin_name), pin.net_name))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let keys = projected_keys(&doc);
+        assert_eq!(keys[&("R1".into(), "1".into())], "GND");
+        assert_eq!(keys[&("R2".into(), "1".into())], "GND~3");
+        assert_eq!(keys[&("R2".into(), "2".into())], "GND~2");
+        assert_eq!(doc.net_labels[1].name, "GND");
+
+        doc.net_labels[0].kind = NetLabelKind::Local;
+        let keys = projected_keys(&doc);
+        assert_ne!(
+            keys[&("R1".into(), "1".into())],
+            keys[&("R2".into(), "1".into())]
+        );
+        doc.symbols.reverse();
+        doc.net_labels.reverse();
+        assert_eq!(projected_keys(&doc), keys);
     }
 
     #[test]
@@ -1503,6 +1838,9 @@ mod tests {
         doc.schema_version = 1;
         let label_id = Uuid::new_v4();
         doc.net_labels.push(DocumentNetLabel {
+            kicad_global_scope: false,
+            text_height_nm: None,
+            shape: None,
             id: label_id,
             sheet_id: DEFAULT_SHEET_ID.to_string(),
             name: "SDA".into(),

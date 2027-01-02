@@ -11,10 +11,18 @@ Build a schematic editor, run electrical checks in a batch job, or place symbols
 Use Rust 1.95 or newer. Add the library to your project with Cargo.
 
 ```sh
-cargo add tokito-schematic@0.1.0
+cargo add tokito-schematic@0.2.0
 ```
 
-[API reference](https://docs.rs/tokito-schematic/0.1.0/tokito_schematic/) · [Crate](https://crates.io/crates/tokito-schematic) · [Release notes](CHANGELOG.md)
+[API reference](https://docs.rs/tokito-schematic/0.2.0/tokito_schematic/) · [Crate](https://crates.io/crates/tokito-schematic) · [Release notes](CHANGELOG.md)
+
+If you are upgrading from 0.1, see the [0.2.0 migration notes](CHANGELOG.md#020)
+for Rust struct and enum changes.
+
+Local documents use unbounded resource limits by default. Apply
+`ResourceLimits::LEGACY_BOUNDED` at hosted admission boundaries that still
+enforce the historical caps. Keep artwork and authored text and label
+metadata in local documents when syncing to a hosted format 3 account.
 
 ## Start with a circuit
 

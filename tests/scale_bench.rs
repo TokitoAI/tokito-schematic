@@ -439,6 +439,9 @@ fn bench_quadratic_baseline() {
             parent.labels.insert(
                 pl,
                 NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id: pl,
                     name: format!("child/N{i}"),
                     kind: NetLabelKind::Hierarchical,
@@ -450,6 +453,9 @@ fn bench_quadratic_baseline() {
             child.labels.insert(
                 cl,
                 NetLabel {
+                    kicad_global_scope: false,
+                    text_height_nm: None,
+                    shape: None,
                     id: cl,
                     name: format!("N{i}"),
                     kind: NetLabelKind::Hierarchical,

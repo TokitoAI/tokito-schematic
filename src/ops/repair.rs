@@ -329,7 +329,8 @@ fn value_sheet(value: &SchematicValue) -> Option<&SheetId> {
         | SchematicValue::SheetSymbol(OnSheet { sheet, .. })
         | SchematicValue::HierarchicalPort(OnSheet { sheet, .. })
         | SchematicValue::BusPath(OnSheet { sheet, .. })
-        | SchematicValue::BusEntry(OnSheet { sheet, .. }) => Some(sheet),
+        | SchematicValue::BusEntry(OnSheet { sheet, .. })
+        | SchematicValue::Artwork(OnSheet { sheet, .. }) => Some(sheet),
         SchematicValue::Sheet(_) | SchematicValue::Net(_) | SchematicValue::EmbeddedSymbol(_) => {
             None
         }

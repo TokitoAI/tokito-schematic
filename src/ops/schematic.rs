@@ -16,15 +16,17 @@
 //! | sheet | `sheet_name`, `sheet_path`, `sheet_page_size`, `sheet_grid`, `title_block[k]` |
 //! | symbol | `symbol_placement` (sheet, position, rotation, mirror), `symbol_reference`, `symbol_value`, `symbol_footprint`, `symbol_definition` (part, library, pins, pin order, body), `symbol_field[k]` |
 //! | wire path | `wire_geometry` (sheet, edges, edge order), `wire_net` |
-//! | net label | `label_placement` (sheet, position, orientation), `label_text` (name, kind) |
+//! | net label | `label_placement` (sheet, position, orientation), `label_text` (name, kind), `label_shape` (local only), `label_text_height` (local only) |
 //! | power port | `power_port_placement` (sheet, position), `power_port_name` |
-//! | text | `text_placement` (sheet, position, rotation), `text_body` |
+//! | text | `text_placement` (sheet, position, rotation, optional local-only layout), `text_body` |
 //! | sheet symbol | `sheet_symbol_placement` (sheet, position), `sheet_symbol_child`, `sheet_symbol_body`, `sheet_symbol_pins` (pins, pin order) |
 //! | hierarchical port | `port_placement` (sheet, position, orientation), `port_name` (name, direction) |
 //! | bus path | `bus_geometry` (sheet, edges, edge order), `bus_name` |
 //!
 //! Nets, embedded symbol sources, topology nodes, no-connects, legacy bus
-//! stubs and bus entries have no registers: they are put whole.
+//! stubs, bus entries and artwork have no registers: they are put whole.
+//! Artwork is local only, like text layouts: a format 3 account does not know
+//! the kind, so a batch that names it is never sent there.
 //!
 //! **Sheet order** is one register, but creating or deleting a sheet keeps
 //! its membership and every write is normalized, so concurrent sheet adds
@@ -35,12 +37,12 @@
 //! import notes) are recomputed by each replica and never appear in an op.
 
 use crate::core::{
-    Bus, BusEdge, BusEdgeId, BusEntry, BusEntryId, BusId, BusName, BusPath, BusPathId,
+    ArtworkId, Bus, BusEdge, BusEdgeId, BusEntry, BusEntryId, BusId, BusName, BusPath, BusPathId,
     CoreDocument, Grid, HierarchicalPort, HierarchicalPortId, LabelId, LogicalNet, Mirror, NetId,
     NetLabel, NetLabelKind, NoConnect, NoConnectId, NodeId, Orientation, Pin, PinKey, Point,
-    PortDirection, PowerPort, PowerPortId, Rect, Rotation, Sheet, SheetId, SheetPin, SheetPinId,
-    SheetSymbol, SheetSymbolId, Size, SymbolId, SymbolInstance, TextId, TextItem, TopologyNode,
-    WireEdge, WireEdgeId, WirePath, WirePathId,
+    PortDirection, PowerPort, PowerPortId, Rect, Rotation, Sheet, SheetArtwork, SheetId, SheetPin,
+    SheetPinId, SheetSymbol, SheetSymbolId, Size, SymbolId, SymbolInstance, TextId, TextItem,
+    TopologyNode, WireEdge, WireEdgeId, WirePath, WirePathId,
 };
 use crate::ops::diff::{diff_entries, diff_whole, merge_maps, Pair};
 use crate::ops::op::{Change, DocKind, Document, Refusal, RegSlot};
@@ -78,6 +80,7 @@ pub enum SchematicKey {
     HierarchicalPort(HierarchicalPortId),
     BusPath(BusPathId),
     BusEntry(BusEntryId),
+    Artwork(ArtworkId),
 }
 
 /// An object that lives on a sheet, with that sheet.
@@ -128,6 +131,7 @@ pub enum SchematicValue {
     HierarchicalPort(OnSheet<HierarchicalPort>),
     BusPath(OnSheet<BusPath>),
     BusEntry(OnSheet<BusEntry>),
+    Artwork(OnSheet<SheetArtwork>),
 }
 
 /// One entry of a string map inside an object; `None` removes it.
@@ -197,6 +201,8 @@ pub struct TextPlacement {
     pub sheet: SheetId,
     pub position: Point,
     pub rotation: Rotation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::core::TextLayout>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -244,6 +250,9 @@ pub enum SchematicReg {
     WireNet(Option<NetId>),
     LabelPlacement(OrientedPlacement),
     LabelText(LabelText),
+    LabelShape(Option<crate::core::GlobalLabelShape>),
+    LabelTextHeight(Option<u32>),
+    LabelKicadGlobalScope(bool),
     PowerPortPlacement(PointPlacement),
     PowerPortName(String),
     TextPlacement(TextPlacement),
@@ -510,9 +519,12 @@ impl Item for NetLabel {
         let (was_sheet, was) = was;
         let (sheet, now) = now;
         let NetLabel {
+            kicad_global_scope,
+            text_height_nm,
             id: _,
             name,
             kind,
+            shape,
             position,
             orientation,
         } = now;
@@ -528,11 +540,26 @@ impl Item for NetLabel {
         }
         if was.name != *name || was.kind != *kind {
             out(Change::Set(
-                key,
+                key.clone(),
                 SchematicReg::LabelText(LabelText {
                     name: name.clone(),
                     kind: *kind,
                 }),
+            ));
+        }
+        if was.shape != *shape {
+            out(Change::Set(key.clone(), SchematicReg::LabelShape(*shape)));
+        }
+        if was.kicad_global_scope != *kicad_global_scope {
+            out(Change::Set(
+                key.clone(),
+                SchematicReg::LabelKicadGlobalScope(*kicad_global_scope),
+            ));
+        }
+        if was.text_height_nm != *text_height_nm {
+            out(Change::Set(
+                key,
+                SchematicReg::LabelTextHeight(*text_height_nm),
             ));
         }
     }
@@ -548,6 +575,15 @@ impl Item for NetLabel {
                 name: replace(&mut self.name, next.name),
                 kind: replace(&mut self.kind, next.kind),
             }),
+            SchematicReg::LabelShape(next) => {
+                SchematicReg::LabelShape(replace(&mut self.shape, next))
+            }
+            SchematicReg::LabelKicadGlobalScope(next) => {
+                SchematicReg::LabelKicadGlobalScope(replace(&mut self.kicad_global_scope, next))
+            }
+            SchematicReg::LabelTextHeight(next) => {
+                SchematicReg::LabelTextHeight(replace(&mut self.text_height_nm, next))
+            }
             _ => return Err(Refusal::WrongRegister),
         })
     }
@@ -607,14 +643,20 @@ impl Item for TextItem {
             text,
             position,
             rotation,
+            layout,
         } = now;
-        if was_sheet != sheet || was.position != *position || was.rotation != *rotation {
+        if was_sheet != sheet
+            || was.position != *position
+            || was.rotation != *rotation
+            || was.layout != *layout
+        {
             out(Change::Set(
                 key.clone(),
                 SchematicReg::TextPlacement(TextPlacement {
                     sheet: sheet.clone(),
                     position: *position,
                     rotation: *rotation,
+                    layout: *layout,
                 }),
             ));
         }
@@ -629,6 +671,7 @@ impl Item for TextItem {
                 sheet: sheet.clone(),
                 position: replace(&mut self.position, next.position),
                 rotation: replace(&mut self.rotation, next.rotation),
+                layout: replace(&mut self.layout, next.layout),
             }),
             SchematicReg::TextBody(next) => SchematicReg::TextBody(replace(&mut self.text, next)),
             _ => return Err(Refusal::WrongRegister),
@@ -817,6 +860,10 @@ impl Item for Bus {
 
 impl Item for BusEntry {
     item_basics!(BusEntry, BusEntryId, bus_entries);
+}
+
+impl Item for SheetArtwork {
+    item_basics!(Artwork, ArtworkId, artwork);
 }
 
 fn write_entry(map: &mut BTreeMap<String, String>, entry: Entry) -> Entry {
@@ -1033,6 +1080,7 @@ fn diff_sheet(id: &SheetId, was: &Sheet, now: &Sheet, out: Out<'_>) {
         hierarchical_ports: _,
         bus_paths: _,
         bus_entries: _,
+        artwork: _,
     } = now;
     if was.name != now.name {
         out(Change::Set(
@@ -1091,6 +1139,7 @@ fn sheet_is_empty(sheet: &Sheet) -> bool {
         hierarchical_ports,
         bus_paths,
         bus_entries,
+        artwork,
     } = sheet;
     symbols.is_empty()
         && nodes.is_empty()
@@ -1104,6 +1153,7 @@ fn sheet_is_empty(sheet: &Sheet) -> bool {
         && hierarchical_ports.is_empty()
         && bus_paths.is_empty()
         && bus_entries.is_empty()
+        && artwork.is_empty()
 }
 
 impl Document for CoreDocument {
@@ -1173,6 +1223,7 @@ impl Document for CoreDocument {
         diff_items::<HierarchicalPort>(before, after, out);
         diff_items::<BusPath>(before, after, out);
         diff_items::<BusEntry>(before, after, out);
+        diff_items::<SheetArtwork>(before, after, out);
         // Sheets last, once their contents have gone.
         for id in deleted_sheets {
             out(Change::Delete(SchematicKey::Sheet(id.clone())));
@@ -1234,6 +1285,9 @@ impl Document for CoreDocument {
             SchematicReg::WireNet(_) => RegSlot::whole("wire_net"),
             SchematicReg::LabelPlacement(_) => RegSlot::whole("label_placement"),
             SchematicReg::LabelText(_) => RegSlot::whole("label_text"),
+            SchematicReg::LabelShape(_) => RegSlot::whole("label_shape"),
+            SchematicReg::LabelTextHeight(_) => RegSlot::whole("label_text_height"),
+            SchematicReg::LabelKicadGlobalScope(_) => RegSlot::whole("label_kicad_global_scope"),
             SchematicReg::PowerPortPlacement(_) => RegSlot::whole("power_port_placement"),
             SchematicReg::PowerPortName(_) => RegSlot::whole("power_port_name"),
             SchematicReg::TextPlacement(_) => RegSlot::whole("text_placement"),
@@ -1274,6 +1328,7 @@ impl Document for CoreDocument {
             SchematicKey::HierarchicalPort(id) => locate::<HierarchicalPort>(self, *id).is_some(),
             SchematicKey::BusPath(id) => locate::<BusPath>(self, *id).is_some(),
             SchematicKey::BusEntry(id) => locate::<BusEntry>(self, *id).is_some(),
+            SchematicKey::Artwork(id) => locate::<SheetArtwork>(self, *id).is_some(),
         }
     }
 
@@ -1341,6 +1396,7 @@ impl Document for CoreDocument {
             }
             (SchematicKey::BusPath(id), value) => put_item::<BusPath>(self, *id, value),
             (SchematicKey::BusEntry(id), value) => put_item::<BusEntry>(self, *id, value),
+            (SchematicKey::Artwork(id), value) => put_item::<SheetArtwork>(self, *id, value),
             (
                 SchematicKey::Sheet(_) | SchematicKey::Net(_) | SchematicKey::EmbeddedSymbol(_),
                 _,
@@ -1392,6 +1448,7 @@ impl Document for CoreDocument {
             SchematicKey::HierarchicalPort(id) => set_item::<HierarchicalPort>(self, *id, reg),
             SchematicKey::BusPath(id) => set_item::<BusPath>(self, *id, reg),
             SchematicKey::BusEntry(id) => set_item::<BusEntry>(self, *id, reg),
+            SchematicKey::Artwork(id) => set_item::<SheetArtwork>(self, *id, reg),
         }
     }
 
@@ -1433,6 +1490,7 @@ impl Document for CoreDocument {
             SchematicKey::HierarchicalPort(id) => delete_item::<HierarchicalPort>(self, *id),
             SchematicKey::BusPath(id) => delete_item::<BusPath>(self, *id),
             SchematicKey::BusEntry(id) => delete_item::<BusEntry>(self, *id),
+            SchematicKey::Artwork(id) => delete_item::<SheetArtwork>(self, *id),
         }
     }
 }
@@ -1563,6 +1621,10 @@ impl crate::ops::undo::References for CoreDocument {
                         .bus_entries
                         .keys()
                         .for_each(|k| out(&SchematicKey::BusEntry(*k)));
+                    sheet
+                        .artwork
+                        .keys()
+                        .for_each(|k| out(&SchematicKey::Artwork(*k)));
                 }
             }
             SchematicKey::EmbeddedSymbol(library_id) => {
@@ -1580,6 +1642,7 @@ impl crate::ops::undo::References for CoreDocument {
             | SchematicKey::PowerPort(_)
             | SchematicKey::NoConnect(_)
             | SchematicKey::Text(_)
+            | SchematicKey::Artwork(_)
             | SchematicKey::Bus(_) => {}
         }
     }
@@ -1832,4 +1895,258 @@ fn label_edit(forward: &[SchematicOp], after: &CoreDocument) -> UndoLabel {
         UndoVerb::Edit,
         sole_symbol(forward).and_then(|key| reference_of(after, key)),
     )
+}
+
+#[cfg(test)]
+mod local_format_tests {
+    use super::*;
+    use crate::core::GlobalLabelShape;
+    use crate::ops::{apply, diff, wire, Revs, VersionCheck};
+
+    #[test]
+    fn label_shape_survives_local_op_replay_undo_and_reopen() {
+        let id = LabelId::new(Uuid::from_u128(1));
+        let sheet_id = SheetId::new("main");
+        let mut sheet = Sheet::empty(sheet_id.clone(), "Main", "/");
+        sheet.labels.insert(
+            id,
+            NetLabel {
+                kicad_global_scope: false,
+                text_height_nm: None,
+                id,
+                name: "SDA".into(),
+                kind: NetLabelKind::Global,
+                shape: Some(GlobalLabelShape::Input),
+                position: Point::ORIGIN,
+                orientation: Orientation::Left,
+            },
+        );
+        let mut original = CoreDocument::empty();
+        original.sheet_order.push(sheet_id.clone());
+        original.sheets.insert(sheet_id.clone(), sheet);
+
+        let mut reopened = CoreDocument::empty();
+        let creates = diff(&reopened, &original, &Revs::new());
+        let encoded = wire::encode(&creates).unwrap();
+        apply(
+            &mut reopened,
+            wire::decode::<CoreDocument>(&encoded).unwrap(),
+            VersionCheck::Skip,
+            1,
+        )
+        .unwrap();
+        assert_eq!(reopened, original);
+
+        let mut edited = original.clone();
+        let label = edited
+            .sheets
+            .get_mut(&sheet_id)
+            .unwrap()
+            .labels
+            .get_mut(&id)
+            .unwrap();
+        label.name = "SCL".into();
+        let rename = diff(&original, &edited, &Revs::new());
+        let rename_json = wire::encode(&rename).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&rename_json).unwrap(),
+            r#"{"format":3,"doc":"schematic","ops":[{"op":"set","key":{"kind":"label","id":"00000000-0000-0000-0000-000000000001"},"reg":{"reg":"label_text","value":{"name":"SCL","kind":"global"}},"base_rev":0}]}"#,
+        );
+        apply(&mut reopened, rename, VersionCheck::Skip, 2).unwrap();
+        assert_eq!(reopened, edited);
+
+        let mut cleared = edited.clone();
+        cleared
+            .sheets
+            .get_mut(&sheet_id)
+            .unwrap()
+            .labels
+            .get_mut(&id)
+            .unwrap()
+            .shape = None;
+        let shape_edit = diff(&edited, &cleared, &Revs::new());
+        assert!(matches!(
+            shape_edit.as_slice(),
+            [SchematicOp::Set {
+                reg: SchematicReg::LabelShape(None),
+                ..
+            }]
+        ));
+        let encoded = wire::encode(&shape_edit).unwrap();
+        let applied = apply(
+            &mut reopened,
+            wire::decode::<CoreDocument>(&encoded).unwrap(),
+            VersionCheck::Skip,
+            3,
+        )
+        .unwrap();
+        assert_eq!(reopened, cleared);
+        apply(&mut reopened, applied.inverse, VersionCheck::Skip, 4).unwrap();
+        assert_eq!(reopened, edited);
+        let saved = serde_json::to_vec(&reopened).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CoreDocument>(&saved).unwrap(),
+            edited
+        );
+    }
+
+    #[test]
+    fn text_layout_survives_local_op_replay_undo_and_reopen() {
+        let id = TextId::new(Uuid::from_u128(1));
+        let sheet_id = SheetId::new("main");
+        let mut sheet = Sheet::empty(sheet_id.clone(), "Main", "/");
+        let text = TextItem {
+            id,
+            text: "Note".into(),
+            position: Point::ORIGIN,
+            rotation: Rotation::R90,
+            layout: None,
+        };
+        sheet.text_items.insert(id, text.clone());
+        let mut original = CoreDocument::empty();
+        original.sheet_order.push(sheet_id.clone());
+        original.sheets.insert(sheet_id.clone(), sheet);
+
+        let mut edited = original.clone();
+        edited.sheets.get_mut(&sheet_id).unwrap().text_items.insert(
+            id,
+            TextItem {
+                layout: Some(crate::core::TextLayout::default()),
+                ..text
+            },
+        );
+        let encoded = wire::encode(&diff(&original, &edited, &Revs::new())).unwrap();
+        let mut replayed = original.clone();
+        let applied = apply(
+            &mut replayed,
+            wire::decode::<CoreDocument>(&encoded).unwrap(),
+            VersionCheck::Skip,
+            1,
+        )
+        .unwrap();
+        assert_eq!(replayed, edited);
+        let saved = serde_json::to_vec(&replayed).unwrap();
+        let mut reopened = serde_json::from_slice::<CoreDocument>(&saved).unwrap();
+        assert_eq!(reopened, edited);
+
+        let undo = wire::encode(&applied.inverse).unwrap();
+        apply(
+            &mut reopened,
+            wire::decode::<CoreDocument>(&undo).unwrap(),
+            VersionCheck::Skip,
+            2,
+        )
+        .unwrap();
+        assert_eq!(reopened, original);
+    }
+
+    #[test]
+    fn artwork_survives_local_op_replay_undo_and_reopen() {
+        use crate::core::{ArtImage, ArtPoint, ArtPolyline, ArtworkShape};
+
+        let sheet_id = SheetId::new("main");
+        let other_id = SheetId::new("other");
+        let mut original = CoreDocument::empty();
+        for id in [&sheet_id, &other_id] {
+            original.sheet_order.push(id.clone());
+            original.sheets.insert(
+                id.clone(),
+                Sheet::empty(id.clone(), id.as_str(), id.as_str()),
+            );
+        }
+        // No artwork leaves the saved form as it was before artwork existed.
+        assert!(!serde_json::to_string(&original)
+            .unwrap()
+            .contains("artwork"));
+
+        let line = SheetArtwork {
+            id: ArtworkId::new(Uuid::from_u128(1)),
+            shape: ArtworkShape::Polyline(ArtPolyline {
+                points: vec![ArtPoint::new(1, 2), ArtPoint::new(75_915_300, 4)],
+                stroke: Default::default(),
+                fill: Default::default(),
+            }),
+        };
+        let image = SheetArtwork {
+            id: ArtworkId::new(Uuid::from_u128(2)),
+            shape: ArtworkShape::Image(ArtImage {
+                center: ArtPoint::new(5, 6),
+                width_nm: 7,
+                height_nm: 8,
+                png: "iVBORw0KGgo=".into(),
+            }),
+        };
+        let mut drawn = original.clone();
+        let sheet = drawn.sheets.get_mut(&sheet_id).unwrap();
+        sheet.artwork.insert(line.id, line.clone());
+        sheet.artwork.insert(image.id, image);
+        assert!(drawn.validate().is_empty());
+
+        // Create both, then move one to another sheet and delete the other.
+        let mut moved = drawn.clone();
+        moved.sheets.get_mut(&sheet_id).unwrap().artwork.clear();
+        moved
+            .sheets
+            .get_mut(&other_id)
+            .unwrap()
+            .artwork
+            .insert(line.id, line);
+
+        let reopen = |doc: &CoreDocument| {
+            serde_json::from_slice::<CoreDocument>(&serde_json::to_vec(doc).unwrap()).unwrap()
+        };
+        let mut replayed = original.clone();
+        let mut inverses = Vec::new();
+        for (seq, (from, to)) in [(&original, &drawn), (&drawn, &moved)].iter().enumerate() {
+            let encoded = wire::encode(&diff(*from, *to, &Revs::new())).unwrap();
+            let applied = apply(
+                &mut replayed,
+                wire::decode::<CoreDocument>(&encoded).unwrap(),
+                VersionCheck::Skip,
+                seq as u64 + 1,
+            )
+            .unwrap();
+            inverses.push(wire::encode(&applied.inverse).unwrap());
+            replayed = reopen(&replayed);
+            assert_eq!(&replayed, *to);
+        }
+        for (seq, (undo, want)) in inverses.iter().rev().zip([&drawn, &original]).enumerate() {
+            apply(
+                &mut replayed,
+                wire::decode::<CoreDocument>(undo).unwrap(),
+                VersionCheck::Skip,
+                seq as u64 + 3,
+            )
+            .unwrap();
+            replayed = reopen(&replayed);
+            assert_eq!(&replayed, want);
+        }
+    }
+
+    #[test]
+    fn a_sheet_with_only_artwork_is_not_empty() {
+        let sheet_id = SheetId::new("main");
+        let mut sheet = Sheet::empty(sheet_id.clone(), "Main", "/");
+        let id = ArtworkId::new(Uuid::from_u128(1));
+        sheet.artwork.insert(
+            id,
+            SheetArtwork {
+                id,
+                shape: crate::core::ArtworkShape::Polyline(crate::core::ArtPolyline {
+                    points: vec![],
+                    stroke: Default::default(),
+                    fill: Default::default(),
+                }),
+            },
+        );
+        let mut doc = CoreDocument::empty();
+        doc.sheet_order.push(sheet_id.clone());
+        doc.sheets.insert(sheet_id.clone(), sheet);
+        assert!(matches!(
+            doc.delete(&SchematicKey::Sheet(sheet_id.clone())),
+            Err(Refusal::SheetNotEmpty)
+        ));
+        doc.delete(&SchematicKey::Artwork(id)).unwrap();
+        doc.delete(&SchematicKey::Sheet(sheet_id)).unwrap();
+    }
 }

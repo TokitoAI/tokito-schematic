@@ -47,7 +47,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::models::NetLabelKind;
+use crate::models::{GlobalLabelShape, NetLabelKind};
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
 
 use crate::layout::annot_metrics as annot;
@@ -177,23 +177,126 @@ const INK_HALF_WIDTH: f32 = crate::layout::canvas::WIRE_WIDTH_WORLD * 0.5;
 /// (tokito#667 Phase 3/4).
 ///
 /// The extents are **asymmetric about the wire axis**, because the graphics
-/// are. A local label draws its triangle and its name entirely ABOVE the wire
+/// are. A native local label draws its triangle and name entirely ABOVE the wire
 /// and nothing at all below it; modelling that as a symmetric `±14` box was
 /// wrong in both directions at once — it under-reported the top (the name's
 /// galley reaches 26 units up, not 14) while reserving 14 units of empty space
 /// underneath that no ink ever occupies.
 pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_deg: f32) -> Rect {
+    label_world_rect_with_shape(name, kind, None, anchor, rotation_deg)
+}
+
+/// Nominal space for a global label's name, including wide glyphs. The
+/// painter can grow this when the actual font needs additional space.
+pub fn global_label_text_size(name: &str) -> Vec2 {
+    vec2(
+        name.chars().count() as f32 * annot::LABEL_TEXT_SIZE,
+        text_height(annot::LABEL_TEXT_SIZE),
+    )
+}
+
+/// How much larger than the default a label draws. The outline, the offsets
+/// and the name all grow by this. A label with no authored height is 1.
+pub fn label_text_scale(kind: NetLabelKind, text_height_nm: Option<u32>) -> f32 {
+    let default = match kind {
+        NetLabelKind::Hierarchical => annot::SMALL_TEXT_SIZE,
+        _ => annot::LABEL_TEXT_SIZE,
+    };
+    text_height_nm.map_or(1.0, |nm| {
+        nm as f32 / 1e6 * crate::layout::canvas::sch_world_per_mm() / default
+    })
+}
+
+/// Global flag outline and text placement in drawing units. Rotation is
+/// clockwise from the wire-facing axis, so the body is behind the anchor.
+pub struct GlobalLabelGeometry {
+    pub outline: [Pos2; 6],
+    pub text_center: Pos2,
+    pub text_angle: f32,
+}
+
+pub fn global_label_geometry(
+    shape: GlobalLabelShape,
+    anchor: Pos2,
+    rotation_deg: f32,
+    text_size: Vec2,
+    scale: f32,
+) -> GlobalLabelGeometry {
+    let padding = 4.0 * scale;
+    let half_height = text_size.y * 0.5 + padding;
+    let near = match shape {
+        GlobalLabelShape::Input | GlobalLabelShape::Bidirectional | GlobalLabelShape::TriState => {
+            half_height
+        }
+        _ => 0.0,
+    };
+    let far_tip = match shape {
+        GlobalLabelShape::Output | GlobalLabelShape::Bidirectional | GlobalLabelShape::TriState => {
+            half_height
+        }
+        _ => 0.0,
+    };
+    let body_length = text_size.x + 2.0 * padding;
+    let far = near + body_length;
+    // The wire-facing axis is an authored quarter-turn. Exact basis vectors
+    // keep every outline vertex on or behind the connection plane.
+    let direction = match (rotation_deg.rem_euclid(360.0) / 90.0).round() as i32 % 4 {
+        1 => Vec2::Y,
+        2 => -Vec2::X,
+        3 => -Vec2::Y,
+        _ => Vec2::X,
+    };
+    let across = vec2(-direction.y, direction.x);
+    let point = |back, cross| anchor - direction * back + across * cross;
+    GlobalLabelGeometry {
+        outline: [
+            anchor,
+            point(near, -half_height),
+            point(far, -half_height),
+            point(far + far_tip, 0.0),
+            point(far, half_height),
+            point(near, half_height),
+        ],
+        text_center: point(near + body_length * 0.5, 0.0),
+        // Vertical text reads bottom-to-top on either side of the wire.
+        text_angle: if direction.x == 0.0 {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        },
+    }
+}
+
+pub fn label_world_rect_with_shape(
+    name: &str,
+    kind: NetLabelKind,
+    shape: Option<GlobalLabelShape>,
+    anchor: Pos2,
+    rotation_deg: f32,
+) -> Rect {
+    sized_label_world_rect(name, kind, shape, None, anchor, rotation_deg)
+}
+
+/// [`label_world_rect_with_shape`] for a label with an authored text height.
+pub fn sized_label_world_rect(
+    name: &str,
+    kind: NetLabelKind,
+    shape: Option<GlobalLabelShape>,
+    text_height_nm: Option<u32>,
+    anchor: Pos2,
+    rotation_deg: f32,
+) -> Rect {
+    let scale = label_text_scale(kind, text_height_nm);
     let (back, forward, up, down) = match kind {
         NetLabelKind::Global => {
-            // Arrowhead + stub behind; name `LEFT_CENTER` forward, so its
-            // galley straddles the axis.
-            let half_text = text_height(annot::LABEL_TEXT_SIZE) * 0.5;
-            (
-                annot::GLOBAL_BACK + annot::GLOBAL_STUB,
-                annot::GLOBAL_TEXT_LEAD + text_width(name, annot::LABEL_TEXT_SIZE),
-                annot::GLOBAL_HALF_HEIGHT.max(half_text),
-                annot::GLOBAL_HALF_HEIGHT.max(half_text),
-            )
+            let geometry = global_label_geometry(
+                shape.unwrap_or_default(),
+                anchor,
+                rotation_deg,
+                global_label_text_size(name) * scale,
+                scale,
+            );
+            return Rect::from_points(&geometry.outline).expand(INK_HALF_WIDTH);
         }
         NetLabelKind::Hierarchical => {
             // A box drawn forward and DOWN from the anchor, name inside it.
@@ -206,6 +309,13 @@ pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_d
                     .max(annot::HIER_TEXT_INSET.y + text_height(annot::SMALL_TEXT_SIZE)),
             )
         }
+        NetLabelKind::Local if text_height_nm.is_some() => (
+            0.0,
+            text_width(name, annot::LABEL_TEXT_SIZE),
+            annot::LABEL_TEXT_SIZE * annot::AUTHORED_LOCAL_CLEARANCE_EM
+                + text_height(annot::LABEL_TEXT_SIZE),
+            0.0,
+        ),
         NetLabelKind::Local | NetLabelKind::NetClassDirective => {
             // Triangle behind the anchor, name `LEFT_BOTTOM` above it: the
             // galley grows UPWARD from the `LOCAL_TEXT_BASELINE` baseline.
@@ -218,7 +328,15 @@ pub fn label_world_rect(name: &str, kind: NetLabelKind, anchor: Pos2, rotation_d
             )
         }
     };
-    oriented_rect(anchor, rotation_deg, back, forward, up, down).expand(INK_HALF_WIDTH)
+    oriented_rect(
+        anchor,
+        rotation_deg,
+        back * scale,
+        forward * scale,
+        up * scale,
+        down * scale,
+    )
+    .expand(INK_HALF_WIDTH)
 }
 
 /// Axis-aligned world rect a power symbol occupies (name text included).
@@ -433,6 +551,16 @@ pub trait TerminalSeparation {
     /// question, with no effect on what [`Self::accept`] later records.
     fn is_separated(&mut self, idx: usize, anchor: Pos2, rotation_deg: f32) -> bool;
 
+    /// Count foreign copper crossings for a legal seat, or reject the seat.
+    fn candidate_crossings(
+        &mut self,
+        idx: usize,
+        anchor: Pos2,
+        rotation_deg: f32,
+    ) -> Option<usize> {
+        self.is_separated(idx, anchor, rotation_deg).then_some(0)
+    }
+
     /// `requests[idx]` has been seated at `anchor`. Every later
     /// [`Self::is_separated`] must treat whatever this label brings with it —
     /// in the app, its lead line — as part of the sheet.
@@ -475,11 +603,9 @@ pub trait TerminalSeparation {
 /// electrical separation then has to argue with, and nothing moves a label
 /// after this function returns.
 ///
-/// [`TerminalSeparation::is_separated`] is called lazily — only for a
-/// candidate that would actually improve on the best found so far, and not at
-/// all once a conflict-free one is accepted — because in the app it routes a
-/// stub through A\*. That short-circuit cannot change the answer: the result
-/// is still the earliest-ranked separated candidate with the fewest conflicts.
+/// [`TerminalSeparation::candidate_crossings`] is evaluated in order of flag
+/// and estimated lead conflicts. Once a legal candidate has no crossings, or
+/// the remaining candidates would add flag overlaps, the search stops.
 pub fn place_labels(
     requests: &[LabelRequest],
     obstacles: &[LabelObstacle],
@@ -544,18 +670,31 @@ pub fn place_labels(
         })
         .collect();
 
+    // Global flag width grows with its character count. When terminals
+    // have equally few clear seats, place the longer caption first so a
+    // shorter flag cannot occupy the space the longer one needs.
+    let caption_lengths: Vec<_> = requests
+        .iter()
+        .map(|request| request.name.chars().count())
+        .collect();
+
     while !remaining.is_empty() {
         // Most-constrained-first: fewest conflict-free candidates wins.
         let next = remaining
             .iter()
-            .min_by(|(key_a, a), (key_b, b)| free[*a].cmp(&free[*b]).then_with(|| key_a.cmp(key_b)))
+            .min_by(|(key_a, a), (key_b, b)| {
+                free[*a]
+                    .cmp(&free[*b])
+                    .then_with(|| caption_lengths[*b].cmp(&caption_lengths[*a]))
+                    .then_with(|| key_a.cmp(key_b))
+            })
             .cloned();
         let Some((key, idx)) = next else { break };
         remaining.remove(&(key, idx));
 
         let request = &requests[idx];
         let rect_of = request.as_rect_fn();
-        let chosen = best_separated_candidate(
+        let preferred = best_separated_candidate(
             request,
             &rect_of,
             &std::mem::take(&mut candidates[idx]),
@@ -564,16 +703,13 @@ pub fn place_labels(
             &remaining,
             idx,
             separation,
-        )
-        // tokito#693: the preferred ladder had nothing electrically legal.
-        // Rather than drop the connection, reach further out — longer stubs
-        // and wider sideways steps — before giving up. This runs ONLY when
-        // the preferred ladder came back empty, so it can never re-rank a
-        // placement the solver would otherwise have made; the drawing it
-        // produces is uglier than the near ones, and a long lead line to a
-        // legible ground beats a pin silently off the net.
-        .or_else(|| {
-            best_separated_candidate(
+        );
+        // Search farther when the preferred ladder cannot seat the flag
+        // cleanly. Keep the near seat when the far ladder cannot improve its
+        // visual score.
+        let chosen = match preferred {
+            Some((_, _, (0, 0, 0))) => preferred,
+            _ => best_separated_candidate(
                 request,
                 &rect_of,
                 &far_candidates_for(request),
@@ -583,8 +719,10 @@ pub fn place_labels(
                 idx,
                 separation,
             )
-        });
-        let Some((anchor, rotation_deg, forced)) = chosen else {
+            .filter(|&(_, _, score)| preferred.is_none_or(|(_, _, near)| score < near))
+            .or(preferred),
+        };
+        let Some((anchor, rotation_deg, score)) = chosen else {
             // Every candidate — near ladder and far — was refused by
             // `separated`. There is no honest anchor here, and seating the
             // label anyway would draw its lead line onto another net's copper
@@ -617,7 +755,7 @@ pub fn place_labels(
         placed[idx] = Some(LabelPlacement {
             anchor,
             rotation_deg,
-            forced,
+            forced: score.0 != 0 || score.2 != 0,
         });
 
         // What just changed: the rects this label now occupies, plus the exit
@@ -649,8 +787,9 @@ pub fn place_labels(
 /// The earliest-ranked [`TerminalSeparation`]-legal candidate with the fewest
 /// visual conflicts, or `None` when the veto refused every one of them.
 ///
-/// Returns `(anchor, rotation, forced)`; `forced` is true when nothing was
-/// conflict-free and the least-bad legal candidate was taken.
+/// Rank flag overlaps, foreign copper crossings, and estimated lead conflicts
+/// in that order. The estimated corridor can overlap the departure symbol
+/// even for a legal route.
 #[allow(clippy::too_many_arguments)]
 fn best_separated_candidate(
     request: &LabelRequest,
@@ -661,40 +800,43 @@ fn best_separated_candidate(
     remaining: &BTreeSet<(String, usize)>,
     idx: usize,
     separation: &mut dyn TerminalSeparation,
-) -> Option<(Pos2, f32, bool)> {
-    // Visual scoring is cheap; electrical separation may run an orthogonal
-    // router. The former loop called `is_separated` for every progressively
-    // better score encountered while walking preference order. In a crowded
-    // 50-symbol generated sheet that meant 12,342 router calls before seating
-    // ~100 terminals. Score first, then validate in exact result order:
-    // fewest conflicts wins, with original candidate rank as the tie-break.
-    // The first electrically legal item is therefore byte-for-byte the same
-    // winner the incremental loop would eventually retain.
-    let mut ranked: Vec<(usize, usize, Pos2, f32)> = candidates
+) -> Option<(Pos2, f32, (usize, usize, usize))> {
+    // Rank flag overlaps first, then actual copper crossings, then estimated
+    // lead conflicts. Within each flag tier a crossing-free seat is final.
+    let mut ranked: Vec<_> = candidates
         .iter()
         .copied()
         .enumerate()
         .map(|(rank, (anchor, rotation))| {
-            let conflicts = occupied(request, rect_of, anchor, rotation)
-                .into_iter()
-                .map(|rect| {
-                    blocked
-                        .iter()
-                        .filter(|other| other.blocks(&request.name, rect))
-                        .count()
-                        + reserved_conflicts(rect, reserved, remaining, idx)
-                })
-                .sum::<usize>();
-            (conflicts, rank, anchor, rotation)
+            let conflicts = |rect| {
+                blocked
+                    .iter()
+                    .filter(|other| other.blocks(&request.name, rect))
+                    .count()
+                    + reserved_conflicts(rect, reserved, remaining, idx)
+            };
+            let [flag, lead] = occupied(request, rect_of, anchor, rotation);
+            ((conflicts(flag), conflicts(lead)), rank, anchor, rotation)
         })
         .collect();
     ranked.sort_by_key(|(conflicts, rank, _, _)| (*conflicts, *rank));
-    for (conflicts, _, anchor, rotation) in ranked {
-        if separation.is_separated(idx, anchor, rotation) {
-            return Some((anchor, rotation, conflicts != 0));
+    let mut best: Option<(Pos2, f32, (usize, usize, usize))> = None;
+    for ((flag, lead), _, anchor, rotation) in ranked {
+        if best.is_some_and(|(_, _, score)| flag > score.0) {
+            break;
+        }
+        let Some(crossings) = separation.candidate_crossings(idx, anchor, rotation) else {
+            continue;
+        };
+        let score = (flag, crossings, lead);
+        if best.is_none_or(|(_, _, previous)| score < previous) {
+            best = Some((anchor, rotation, score));
+        }
+        if crossings == 0 {
+            break;
         }
     }
-    None
+    best
 }
 
 impl LabelRequest {
@@ -867,12 +1009,9 @@ fn candidates_for(request: &LabelRequest) -> Vec<(Pos2, f32)> {
 /// The last-resort ladder: everything [`candidates_for`] deliberately does not
 /// offer, because it is further away than a tidy schematic wants (tokito#693).
 ///
-/// [`place_labels`] reaches for this **only** when every preferred candidate
-/// was refused by [`TerminalSeparation`] — the case that used to end with the
-/// terminal dropped and its pin silently off the net. The trade it makes is
-/// explicit: a long lead line and a flag well away from its pin, in exchange
-/// for the connection existing at all. It never competes with the preferred
-/// ladder, so no placement that already had an answer can change.
+/// [`place_labels`] reaches for this when the preferred ladder cannot find
+/// a visually clear, electrically legal seat. A longer lead can clear a
+/// visual conflict or recover a connection that would otherwise be dropped.
 ///
 /// It is deliberately *not* simply "more of the same". A crowded terminal is
 /// usually walled in near the pin, so the two axes that matter are reach along
@@ -1160,28 +1299,43 @@ mod tests {
         );
     }
 
-    /// The fallback ladder must never outrank a preferred candidate: it only
-    /// runs when the preferred ladder came back with nothing at all. Otherwise
-    /// widening the search would quietly re-rank every existing placement.
     #[test]
-    fn the_fallback_ladder_never_preempts_a_preferred_candidate_693() {
-        let requests = vec![request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))];
-        // Only the very first standoff is legal, and it is the worst-ranked
-        // possible seat visually: a blocker covers it, so every candidate is
-        // "forced". The far ladder holds conflict-free seats — and must still
-        // not be reached, because the preferred ladder produced an answer.
-        let blocker = Rect::from_min_max(pos2(-GRID_PX, -GRID_PX), pos2(GRID_PX * 1.5, GRID_PX));
+    fn clear_fallback_preempts_a_forced_preferred_candidate() {
+        let requests = vec![LabelRequest {
+            shape: LabelShape::Power,
+            ..request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))
+        }];
+        // The blocker overlaps the first flag but clears its lead corridor.
+        let blocker = Rect::from_min_max(pos2(GRID_PX, 10.0), pos2(GRID_PX + 1.0, 15.0));
         let mut separation = Refuse::these(
             candidates_for(&requests[0])
                 .into_iter()
                 .map(|(anchor, _)| anchor)
-                .filter(|anchor| anchor.distance(Pos2::ZERO) > GRID_PX * 1.5)
+                .chain(std::iter::once(Pos2::ZERO))
+                .filter(|anchor| *anchor != pos2(GRID_PX, 0.0))
                 .collect(),
         );
         let placed = place_labels(&requests, &[LabelObstacle::fixed(blocker)], &mut separation);
-        let placed = placed[0].expect("the first standoff is legal");
+        let placed = placed[0].expect("the far ladder has a clear seat");
+        assert_ne!(placed.anchor, Pos2::ZERO);
+        assert!(candidates_for(&requests[0])
+            .iter()
+            .all(|(anchor, _)| *anchor != placed.anchor));
+        assert!(!placed.forced);
+    }
+
+    #[test]
+    fn equally_blocked_far_seats_keep_the_preferred_anchor() {
+        let requests = vec![LabelRequest {
+            shape: LabelShape::Power,
+            ..request("a", "GND", Pos2::ZERO, vec2(1.0, 0.0))
+        }];
+        let blocker = LabelObstacle::fixed(Rect::EVERYTHING);
+        let mut separation = Refuse::nothing();
+        let placed = place_labels(&requests, &[blocker], &mut separation);
+        let placed = placed[0].expect("all seats are electrically permitted");
+        assert!(placed.forced);
         assert_eq!(placed.anchor, pos2(GRID_PX, 0.0));
-        assert!(placed.forced, "the blocker makes this a forced seat");
     }
 
     /// A label must not park on a still-unplaced terminal's one grid of exit.
@@ -1317,6 +1471,81 @@ mod tests {
             let request = request("a", "EN", Pos2::ZERO, exit);
             let placed = place_all(&[request], &[]);
             assert_eq!(placed[0].rotation_deg, expected_rotation);
+        }
+    }
+
+    #[test]
+    fn global_label_shape_and_text_stay_behind_the_wire_at_all_rotations() {
+        use GlobalLabelShape::*;
+        for (shape, near_point, far_point) in [
+            (Input, true, false),
+            (Output, false, true),
+            (Bidirectional, true, true),
+            (TriState, true, true),
+            (Passive, false, false),
+        ] {
+            for (rotation, wire) in [
+                (0.0, Vec2::X),
+                (90.0, Vec2::Y),
+                (180.0, -Vec2::X),
+                (270.0, -Vec2::Y),
+            ] {
+                for name in ["A", "WWWWWWWWWWWWWWWWWWWWWWWW"] {
+                    let size = global_label_text_size(name);
+                    let geometry = global_label_geometry(shape, Pos2::ZERO, rotation, size, 1.0);
+                    let back = |p: Pos2| -p.to_vec2().dot(wire);
+                    let [tip, near, far, end, _, _] = geometry.outline;
+                    assert_eq!(tip, Pos2::ZERO);
+                    assert!(geometry.outline.into_iter().all(|p| back(p) >= 0.0));
+                    assert_eq!(back(near) > 0.0, near_point);
+                    assert_eq!(back(end) > back(far), far_point);
+                    assert!(back(geometry.text_center) - size.x * 0.5 > back(near));
+                    assert!(back(geometry.text_center) + size.x * 0.5 < back(far));
+                    assert_eq!(geometry.text_angle == 0.0, wire.y == 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_height_scales_the_outline_and_absent_height_keeps_the_default() {
+        let wpm = crate::layout::canvas::sch_world_per_mm();
+        let kind = NetLabelKind::Global;
+        assert_eq!(label_text_scale(kind, None), 1.0);
+        let scale = label_text_scale(kind, Some(1_270_000));
+        assert!((scale * annot::LABEL_TEXT_SIZE - 1.27 * wpm).abs() < 1e-3);
+        for rotation in [0.0, 90.0, 180.0, 270.0] {
+            let rect =
+                |height| sized_label_world_rect("SDA", kind, None, height, Pos2::ZERO, rotation);
+            let (small, large) = (rect(None), rect(Some(1_270_000)));
+            let pad = 2.0 * INK_HALF_WIDTH;
+            assert!((large.width() - pad - (small.width() - pad) * scale).abs() < 0.01);
+            assert!((large.height() - pad - (small.height() - pad) * scale).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn authored_local_label_bounds_clear_adjacent_wire_in_all_orientations() {
+        let anchor = Pos2::ZERO;
+        let font = 1.27 * crate::layout::canvas::sch_world_per_mm();
+        for (rotation, forward, above) in [
+            (0.0, Vec2::X, -Vec2::Y),
+            (90.0, Vec2::Y, -Vec2::X),
+            (180.0, -Vec2::X, -Vec2::Y),
+            (270.0, -Vec2::Y, -Vec2::X),
+        ] {
+            let rect = sized_label_world_rect(
+                "USB_FTDI_N",
+                NetLabelKind::Local,
+                None,
+                Some(1_270_000),
+                anchor,
+                rotation,
+            );
+            assert!(rect.contains(anchor));
+            assert!(rect.contains(anchor + forward * font + above * font));
+            assert!(!rect.contains(anchor - forward * font));
+            assert!(!rect.contains(anchor + forward * font + above * (2.0 * font)));
         }
     }
 

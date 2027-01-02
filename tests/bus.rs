@@ -213,6 +213,9 @@ fn labeled_pin_component(
         edge_order: vec![edge_id],
     };
     let net_label = NetLabel {
+        kicad_global_scope: false,
+        text_height_nm: None,
+        shape: None,
         id: LabelId::new(uuid(seed + 5)),
         name: label.to_string(),
         kind: NetLabelKind::Local,
@@ -301,6 +304,79 @@ fn wire_through_ripper_joins_the_member_net() {
         snapshot.diagnostics.is_empty(),
         "{:?}",
         snapshot.diagnostics
+    );
+}
+
+#[test]
+fn global_label_does_not_join_native_local_label_or_bus_member() {
+    let (mut document, sheet, entry, _, _) = canonical_bus_document();
+    let (local_symbol, local_key) = labeled_pin_component(
+        &mut document,
+        &sheet,
+        900,
+        "DATA2",
+        Point::new(300, 80),
+        Point::new(100, 80),
+    );
+    let (global_symbol, global_key) = labeled_pin_component(
+        &mut document,
+        &sheet,
+        950,
+        "DATA2",
+        Point::new(300, 120),
+        Point::new(100, 120),
+    );
+    let sheet_data = document.sheets.get_mut(&sheet).unwrap();
+    sheet_data
+        .labels
+        .get_mut(&LabelId::new(uuid(955)))
+        .unwrap()
+        .kind = NetLabelKind::Global;
+
+    let snapshot = ConnectivitySnapshot::build(&document);
+    let global_pin = PinIdentity {
+        symbol: global_symbol,
+        key: global_key,
+    };
+    let global = snapshot.pin_nets[&global_pin];
+    let local = snapshot.pin_nets[&PinIdentity {
+        symbol: local_symbol,
+        key: local_key.clone(),
+    }];
+    assert_eq!(local, snapshot.bus_entry_nets[&entry]);
+    assert_ne!(local, global);
+
+    document
+        .sheets
+        .get_mut(&sheet)
+        .unwrap()
+        .labels
+        .get_mut(&LabelId::new(uuid(905)))
+        .unwrap()
+        .kicad_global_scope = true;
+    let snapshot = ConnectivitySnapshot::build(&document);
+    assert_eq!(
+        snapshot.pin_nets[&PinIdentity {
+            symbol: local_symbol,
+            key: local_key,
+        }],
+        snapshot.bus_entry_nets[&entry]
+    );
+    assert_ne!(
+        snapshot.bus_entry_nets[&entry],
+        snapshot.pin_nets[&global_pin]
+    );
+
+    document
+        .sheets
+        .get_mut(&sheet)
+        .unwrap()
+        .labels
+        .remove(&LabelId::new(uuid(905)));
+    let snapshot = ConnectivitySnapshot::build(&document);
+    assert_ne!(
+        snapshot.bus_entry_nets[&entry],
+        snapshot.pin_nets[&global_pin]
     );
 }
 

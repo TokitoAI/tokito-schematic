@@ -24,7 +24,17 @@ pub fn content_bounds(snap: &CanvasSnapshot) -> Option<Rect> {
     }
 
     for label in &snap.net_labels {
-        r = r.union(Rect::from_center_size(label.pos, egui::vec2(48.0, 24.0)));
+        r = r.union(match label.text_height_nm {
+            None => Rect::from_center_size(label.pos, egui::vec2(48.0, 24.0)),
+            Some(height) => crate::layout::label_placement::sized_label_world_rect(
+                &label.name,
+                label.kind,
+                label.shape,
+                Some(height),
+                label.pos,
+                label.rotation_deg,
+            ),
+        });
         any = true;
     }
 
@@ -58,8 +68,7 @@ pub fn content_bounds(snap: &CanvasSnapshot) -> Option<Rect> {
     }
 
     for t in &snap.text_items {
-        let w = (t.text.len() as f32 * 7.0).clamp(24.0, 400.0);
-        r = r.union(Rect::from_min_size(t.pos, egui::vec2(w, 22.0)));
+        r = r.union(t.world_rect());
         any = true;
     }
 
